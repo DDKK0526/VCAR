@@ -57,7 +57,7 @@ python seg_interactive_viewer.py \
 
 The DINO local foreground check is enabled by default. If the checkpoint is not available, pass the directory above (or set `VCAR_DINOV3_MODEL_PATH`) or turn off **DINO local foreground check** in the interface; the remaining pipeline does not require DINO.
 
-Open **http://localhost:8080** to choose a view, annotate the target and run segmentation.
+Open **[http://localhost:8080](http://localhost:8080)** to choose a view, annotate the target and run segmentation.
 
 Two segmentation presets are available:
 

@@ -57,7 +57,7 @@ python seg_interactive_viewer.py \
 
 DINO 本地前景检查默认开启。若尚未下载权重，请传入上面的检查点目录（或设置 `VCAR_DINOV3_MODEL_PATH`），或在界面中关闭 **DINO local foreground check**；其余流程不依赖 DINO
 
-打开 **http://localhost:8080**，选择视角、标注目标并运行分割
+打开 **[http://localhost:8080](http://localhost:8080)**，选择视角、标注目标并运行分割
 
 提供两种分割预设：
 
