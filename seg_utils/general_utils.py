@@ -1,4 +1,7 @@
 import os
+import threading
+from urllib.parse import urlparse
+
 import cv2
 import torch
 import requests
@@ -8,6 +11,60 @@ from argparse import ArgumentParser, Namespace
 from plyfile import PlyData, PlyElement
 from gaussiansplatting.scene.gaussian_model import GaussianModel
 from seg_utils.render_utils import render_gsplat_camera
+
+
+SAM_CONNECT_TIMEOUT_SECONDS = 5.0
+SAM_READ_TIMEOUT_SECONDS = 1800.0
+_SAM_REQUEST_LOCKS = {}
+_SAM_LOCKS_GUARD = threading.Lock()
+
+
+def _sam_http_session(api_url):
+    """Create a session that cannot proxy loopback SAM requests."""
+    session = requests.Session()
+    hostname = urlparse(api_url).hostname
+    if hostname in {"localhost", "127.0.0.1", "::1"}:
+        session.trust_env = False
+    return session
+
+
+def validate_sam_service(
+    api_url,
+    timeout=SAM_CONNECT_TIMEOUT_SECONDS,
+    required_capabilities=(),
+):
+    """Check the SAM API contract before rendering a segmentation batch."""
+    health_url = f"{api_url.rstrip('/')}/"
+    try:
+        with _sam_http_session(health_url) as session:
+            response = session.get(health_url, timeout=timeout)
+        response.raise_for_status()
+    except requests.RequestException as error:
+        raise RuntimeError(
+            f"SAM service is unavailable at {health_url}. Start "
+            "sam3_segment_api.py before segmentation."
+        ) from error
+    try:
+        payload = response.json()
+    except requests.exceptions.JSONDecodeError as error:
+        raise RuntimeError(
+            f"SAM health endpoint returned non-JSON content: {health_url}"
+        ) from error
+    if not isinstance(payload, dict) or payload.get("status") != "running":
+        raise RuntimeError(
+            f"Unexpected SAM health response from {health_url}: {payload!r}"
+        )
+    capabilities = payload.get("capabilities", [])
+    if not isinstance(capabilities, list):
+        capabilities = []
+    missing = sorted(set(required_capabilities) - set(capabilities))
+    if missing:
+        raise RuntimeError(
+            "The running SAM service is missing required capabilities "
+            f"{missing}. Stop the old service and restart the repository-root "
+            "sam3_segment_api.py."
+        )
+    return payload
 
 
 def get_combined_args(parser : ArgumentParser, model_path):
@@ -31,7 +88,7 @@ def get_combined_args(parser : ArgumentParser, model_path):
 
     merged_dict = vars(args_cfgfile).copy()
     for k,v in vars(args_cmdline).items():
-        if v != None:
+        if v is not None:
             merged_dict[k] = v
     return Namespace(**merged_dict)
 
@@ -75,15 +132,20 @@ def save_background_gs(pc, foreground_indices_mask, save_path):
 
 
 def load_masks_from_folder(mask_folder):
-    """Load masks from folder, return mask dictionary, key is frame index"""
-    mask_files = [f for f in os.listdir(mask_folder) if f.endswith('.jpg')]
+    """Load numbered JPEG/PNG masks without ambiguous frame identities."""
+    mask_files = [f for f in os.listdir(mask_folder)
+                  if os.path.splitext(f)[1].lower() in {'.jpg', '.png'}]
     masks_dict = {}
 
     for mask_file in mask_files:
         # Extract frame index from file name, e.g. 00005.jpg -> 5
         frame_idx = int(os.path.splitext(mask_file)[0])
+        if frame_idx in masks_dict:
+            raise ValueError(f"Duplicate mask frame index: {frame_idx}")
         mask_path = os.path.join(mask_folder, mask_file)
         mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+        if mask is None:
+            raise ValueError(f"Could not read mask: {mask_path}")
         mask = (mask > 128).astype(np.uint8)
         masks_dict[frame_idx] = mask
 
@@ -91,7 +153,9 @@ def load_masks_from_folder(mask_folder):
 
 
 def call_sam_video_segment(frame_folder, first_frame_idx, points, boxes, text=None, object_name=None,
-                           background_color=[255, 255, 255], api_url="http://localhost:8000/segment"):
+                           background_color=[255, 255, 255], api_url="http://localhost:8000/segment",
+                           connect_timeout=SAM_CONNECT_TIMEOUT_SECONDS,
+                           read_timeout=SAM_READ_TIMEOUT_SECONDS):
     """Call SAM video segmentation API"""
     if object_name is None:
         object_name = "object"
@@ -121,8 +185,44 @@ def call_sam_video_segment(frame_folder, first_frame_idx, points, boxes, text=No
         "background_color": background_color,
     }
 
-    response = requests.post(api_url, json=data)
-    return response.json()
+    # Some managed environments configure HTTP proxies without adding
+    # loopback addresses to NO_PROXY. In that case requests silently sends a
+    # localhost call to the proxy, and the SAM service never sees it.
+    with _SAM_LOCKS_GUARD:
+        request_lock = _SAM_REQUEST_LOCKS.setdefault(api_url.rstrip('/'), threading.Lock())
+    # A shared predictor must not receive overlapping preview/completion sessions.
+    with request_lock, _sam_http_session(api_url) as session:
+        try:
+            response = session.post(
+                api_url,
+                json=data,
+                timeout=(connect_timeout, read_timeout),
+            )
+        except requests.RequestException as error:
+            raise RuntimeError(
+                f"SAM API request failed before a response was received from "
+                f"{api_url}: {error}"
+            ) from error
+
+    response_preview = response.text[:500].strip()
+    try:
+        response.raise_for_status()
+    except requests.RequestException as error:
+        detail = response_preview or "empty response body"
+        raise RuntimeError(
+            f"SAM API returned HTTP {response.status_code} from {api_url}: "
+            f"{detail}"
+        ) from error
+
+    try:
+        return response.json()
+    except requests.exceptions.JSONDecodeError as error:
+        detail = response_preview or "empty response body"
+        content_type = response.headers.get("content-type", "unknown")
+        raise RuntimeError(
+            f"SAM API returned a non-JSON response from {api_url} "
+            f"(content-type: {content_type}): {detail}"
+        ) from error
 
 
 def render_segmented_results(ply_path, cameras, save_dir, pipeline, background, sh_degree, 

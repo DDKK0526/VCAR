@@ -1,0 +1,3 @@
+# Keep text checkouts consistent across platforms, including Windows.
+# Binary files are auto-detected and left untouched.
+* text=auto eol=lf

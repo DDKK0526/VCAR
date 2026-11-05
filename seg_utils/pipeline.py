@@ -7,6 +7,8 @@ import pickle
 import shutil
 from argparse import ArgumentParser
 from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional, List, Tuple, Dict, Any
 
 import cv2
@@ -23,6 +25,7 @@ from seg_utils.ensemble_utils import mask_inverse, ensemble
 from seg_utils.boundary_compression import compute_boundary_compression_axes
 from seg_utils.mask_filter import filter_low_quality_masks
 from seg_utils.post_filter import robust_center_outlier_filter_indices, compute_robust_sphere_center
+from seg_utils.ply_validation import inspect_3dgs_ply
 from seg_utils.render_utils import (
     RenderConfig, build_virtual_camera, create_pinhole_intrinsics,
     create_look_at_view_matrix, render_gsplat_camera
@@ -53,6 +56,7 @@ VIEW_COVERAGE_MIN_VISIBLE_RATIO = 0.01
 class SegmentationContext:
     """Model configuration and render settings for one segmentation scene."""
     model_path: str
+    ply_path: str
     source_path: str
     dataset: Any
     pipeline: Any
@@ -109,31 +113,54 @@ def _resolve_source_path(
 def create_segmentation_context(
     model_path: str,
     source_path: Optional[str] = None,
+    require_source_path: bool = True,
 ) -> SegmentationContext:
-    """Create a context and optionally override cfg_args training data."""
+    """Create a context and optionally override cfg_args training data.
+
+    Arbitrary-view segmentation only loads the trained PLY and may set
+    ``require_source_path=False``.  Legacy camera loading keeps the strict
+    default because ``Scene`` still needs the original images and COLMAP data.
+    """
     model_path = os.path.abspath(os.path.expanduser(model_path))
     parser = ArgumentParser(description="Segmentation Context")
     model = ModelParams(parser, sentinel=True)
     pipeline = PipelineParams(parser)
     parser.add_argument("--iteration", default=-1, type=int)
     args = get_combined_args(parser, model_path)
-    args.source_path = _resolve_source_path(
-        model_path=model_path,
-        configured_source_path=getattr(args, "source_path", ""),
-        source_path_override=source_path,
-    )
+    if require_source_path:
+        args.source_path = _resolve_source_path(
+            model_path=model_path,
+            configured_source_path=getattr(args, "source_path", ""),
+            source_path_override=source_path,
+        )
+    else:
+        optional_source_path = source_path or getattr(args, "source_path", "")
+        if optional_source_path:
+            optional_source_path = os.path.abspath(
+                os.path.expanduser(optional_source_path)
+            )
+        args.source_path = optional_source_path
 
     configs = RenderConfig(white_background=True, debug=False,
                            compute_cov3D_python=False, convert_SHs_python=True)
     bg_color = [1, 1, 1] if configs.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
 
+    resolved_source_path = args.source_path
     dataset = model.extract(args)
+    if not require_source_path:
+        dataset.source_path = resolved_source_path
     dataset = _patch_gaussian_splatting_dataset_defaults(dataset)
     dataset.model_path = args.model_path
 
     return SegmentationContext(
         model_path=model_path,
+        ply_path=os.path.join(
+            model_path,
+            "point_cloud",
+            "iteration_30000",
+            "point_cloud.ply",
+        ),
         source_path=dataset.source_path,
         dataset=dataset,
         pipeline=pipeline,
@@ -143,8 +170,89 @@ def create_segmentation_context(
     )
 
 
+def _infer_sh_degree_from_ply(ply_path: Path) -> int:
+    """Infer the spherical-harmonics degree from a 3DGS PLY header."""
+    return inspect_3dgs_ply(ply_path).sh_degree
+
+
+def _require_cuda_runtime() -> None:
+    """Fail before model loading when this CUDA-only path cannot run."""
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "Arbitrary-view 3DGS rendering requires a CUDA-enabled PyTorch "
+            "runtime and a visible NVIDIA GPU. Verify the VCAR environment "
+            "with: python -c \"import torch; print(torch.cuda.is_available())\""
+        )
+
+
+def create_ply_segmentation_context(
+    ply_path: str,
+    source_path: Optional[str] = None,
+) -> SegmentationContext:
+    """Create the lightweight context used by arbitrary-view segmentation."""
+    resolved_ply_path = Path(ply_path).expanduser().resolve()
+    if not resolved_ply_path.is_file():
+        raise FileNotFoundError(f"3DGS PLY does not exist: {resolved_ply_path}")
+    if resolved_ply_path.suffix.lower() != ".ply":
+        raise ValueError(f"Expected a .ply file: {resolved_ply_path}")
+
+    model_path = next(
+        (
+            parent
+            for parent in resolved_ply_path.parents
+            if (parent / "cfg_args").is_file()
+        ),
+        resolved_ply_path.parent,
+    )
+    resolved_source_path = ""
+    if source_path:
+        resolved_source = Path(source_path).expanduser().resolve()
+        if not resolved_source.is_dir():
+            raise FileNotFoundError(
+                f"Optional source scene directory does not exist: {resolved_source}"
+            )
+        resolved_source_path = str(resolved_source)
+
+    ply_metadata = inspect_3dgs_ply(resolved_ply_path)
+    _require_cuda_runtime()
+    sh_degree = ply_metadata.sh_degree
+    render_config = RenderConfig(
+        white_background=True,
+        debug=False,
+        compute_cov3D_python=False,
+        convert_SHs_python=True,
+    )
+    background = torch.tensor(
+        [1, 1, 1],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    dataset = SimpleNamespace(
+        model_path=str(model_path),
+        source_path=resolved_source_path,
+        sh_degree=sh_degree,
+        white_background=True,
+    )
+    args = SimpleNamespace(
+        model_path=str(model_path),
+        source_path=resolved_source_path,
+        sh_degree=sh_degree,
+        iteration=-1,
+    )
+    return SegmentationContext(
+        model_path=str(model_path),
+        ply_path=str(resolved_ply_path),
+        source_path=resolved_source_path,
+        dataset=dataset,
+        pipeline=render_config,
+        background=background,
+        sh_degree=sh_degree,
+        args=args,
+    )
+
+
 def _get_original_ply_path(ctx: SegmentationContext) -> str:
-    return os.path.join(ctx.model_path, "point_cloud", "iteration_30000", "point_cloud.ply")
+    return ctx.ply_path
 
 
 def _load_gaussians(ctx: SegmentationContext, ply_path: Optional[str] = None) -> GaussianModel:

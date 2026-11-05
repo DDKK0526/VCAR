@@ -2,12 +2,19 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
 
 # Local environments
 .venv/
 venv/
 env/
 .env
+.env.*
+!.env.example
 
 # Third-party repositories installed from upstream
 sam3/
@@ -18,6 +25,10 @@ outputs/
 temp_frames/
 **/temp_frames/
 data/
+checkpoints/
+weights/
+
+# Local regression tests
 tests/
 
 # Editor and OS files

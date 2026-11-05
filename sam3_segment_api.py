@@ -1,6 +1,15 @@
+"""Serve SAM video segmentation with repository-local code and assets.
+
+Run ``python sam3_segment_api.py`` from the VCAR environment. Package and
+vocabulary paths are resolved from this file, without requiring PYTHONPATH.
+Predictors remain lazy and are cached after their first successful request.
+"""
+
 import os
 import gc
+import sys
 import uvicorn
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -10,6 +19,13 @@ from typing import List, Optional, Dict
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+
+# Put the actual Python package ahead of the outer SAM checkout directory.
+# Otherwise an editable install can expose sam3 as a namespace with __file__=None.
+PROJECT_ROOT = Path(__file__).resolve().parent
+SAM3_ROOT = PROJECT_ROOT / "sam3"
+if str(SAM3_ROOT) not in sys.path:
+    sys.path.insert(0, str(SAM3_ROOT))
 
 # SAM3 builders
 from sam3.model_builder import (
@@ -26,7 +42,11 @@ if device.type == "cuda":
         torch.backends.cudnn.allow_tf32 = True
 
 # ==================== Lazy Loading ====================
-VIDEO_CKPT_PATH = "./weights/sam3.pt"  # checkpoint path
+VIDEO_CKPT_PATH = str(
+    SAM3_ROOT / "weights" / "sam3.pt"
+)
+
+BPE_PATH = str(SAM3_ROOT / "sam3" / "assets" / "bpe_simple_vocab_16e6.txt.gz")
 
 _video_predictor = None  # Global cache: text prompt predictor
 _tracker_predictor = None  # Global cache: point/box predictor
@@ -37,6 +57,7 @@ def get_video_predictor():
     if _video_predictor is None:
         _video_predictor = build_sam3_video_predictor(
             checkpoint_path=VIDEO_CKPT_PATH,
+            bpe_path=BPE_PATH,
         )
     return _video_predictor
 
@@ -46,6 +67,7 @@ def get_tracker_predictor():
     if _tracker_predictor is None:
         sam3_model = build_sam3_video_model(
             checkpoint_path=VIDEO_CKPT_PATH,
+            bpe_path=BPE_PATH,
             device=device,
         )
         _tracker_predictor = sam3_model.tracker
@@ -78,12 +100,21 @@ class SegmentRequest(BaseModel):
     output_dir: Optional[str] = None
     background_color: Optional[List[int]] = Field([0, 0, 0])
 
+
+class FrameQuality(BaseModel):
+    frame_idx: int
+    predicted_iou: Optional[float] = None
+    effective_iou: Optional[float] = None
+    object_probability: Optional[float] = None
+
+
 class SegmentResponse(BaseModel):
     success: bool
     message: str
     frame_count: int
     objects: List[str]
     result_paths: Dict[str, Dict[str, str]]
+    frame_quality: Dict[str, List[FrameQuality]] = Field(default_factory=dict)
 
 
 # ==================== FastAPI Application ====================
@@ -109,10 +140,52 @@ async def root():
         "status": "running",
         "device": str(device),
         "docs": "/docs",
+        "api_version": 2,
+        "capabilities": ["frame_quality.predicted_iou"],
     }
 
 
 # ==================== Process Functions ====================
+
+def _score_values(value, count: int, sigmoid: bool = False) -> List[Optional[float]]:
+    """Convert a SAM score tensor/array into one scalar per object."""
+    if value is None:
+        return [None] * count
+    values = torch.as_tensor(value).detach().float().reshape(-1)
+    if sigmoid:
+        values = torch.sigmoid(values)
+    if values.numel() == 1 and count > 1:
+        values = values.repeat(count)
+    if values.numel() < count:
+        raise ValueError(
+            f"SAM returned {values.numel()} scores for {count} objects"
+        )
+    return [float(item) for item in values[:count].cpu()]
+
+
+def _frame_quality(
+    obj_ids,
+    predicted_iou=None,
+    effective_iou=None,
+    object_probability=None,
+    probability_is_logit: bool = False,
+) -> Dict[int, Dict[str, Optional[float]]]:
+    object_ids = [int(item) for item in obj_ids]
+    predicted = _score_values(predicted_iou, len(object_ids))
+    effective = _score_values(effective_iou, len(object_ids))
+    probabilities = _score_values(
+        object_probability,
+        len(object_ids),
+        sigmoid=probability_is_logit,
+    )
+    return {
+        object_id: {
+            "predicted_iou": predicted[index],
+            "effective_iou": effective[index],
+            "object_probability": probabilities[index],
+        }
+        for index, object_id in enumerate(object_ids)
+    }
 
 def process_text_prompts(request: SegmentRequest, frame_names: List[str], annotation_to_obj_ids: Dict):
     """Process text annotations"""
@@ -156,6 +229,10 @@ def process_text_prompts(request: SegmentRequest, frame_names: List[str], annota
             "masks": masks,
             "boxes": out["out_boxes_xywh"],
             "scores": out["out_probs"],
+            "quality": _frame_quality(
+                out["out_obj_ids"],
+                object_probability=out["out_probs"],
+            ),
         }
 
     # 4) Close session and clean up GPU memory
@@ -219,7 +296,7 @@ def process_visual_prompts(
 
     # Propagate
     video_segments: Dict[int, Dict] = {}
-    for fidx, obj_ids, _, res_masks, _ in tp.propagate_in_video(
+    for fidx, obj_ids, _, res_masks, object_scores in tp.propagate_in_video(
         infer_state,
         start_frame_idx=0,
         max_frame_num_to_track=len(frame_names),
@@ -227,11 +304,24 @@ def process_visual_prompts(
         propagate_preflight=True,
     ):
         masks = [(m > 0).cpu().numpy().squeeze() for m in res_masks]
+        storage_key = (
+            "cond_frame_outputs"
+            if fidx in infer_state["output_dict"]["cond_frame_outputs"]
+            else "non_cond_frame_outputs"
+        )
+        frame_output = infer_state["output_dict"][storage_key][fidx]
         video_segments[fidx] = {
             "obj_ids": np.array(obj_ids),
             "masks": np.array(masks),
             "boxes": None,
             "scores": None,
+            "quality": _frame_quality(
+                obj_ids,
+                predicted_iou=frame_output.get("iou_score"),
+                effective_iou=frame_output.get("eff_iou_score"),
+                object_probability=object_scores,
+                probability_is_logit=True,
+            ),
         }
 
     # Clear state and GPU memory
@@ -283,6 +373,11 @@ async def segment_video(request: SegmentRequest):
         annotation_to_obj_ids=ann2obj,
         background_color=bg_color,
     )
+    frame_quality = collect_frame_quality(
+        video_segments,
+        request.annotations,
+        ann2obj,
+    )
 
     del video_segments
     torch.cuda.empty_cache()
@@ -294,10 +389,32 @@ async def segment_video(request: SegmentRequest):
         frame_count=len(frame_names),
         objects=list(result_paths.keys()),
         result_paths=result_paths,
+        frame_quality=frame_quality,
     )
 
 
 # ==================== Helper Functions ====================
+
+def collect_frame_quality(
+    video_segments: Dict[int, Dict],
+    annotations: List[ObjectAnnotation],
+    annotation_to_obj_ids: Dict[int, List[int]],
+) -> Dict[str, List[Dict[str, Optional[float]]]]:
+    """Return per-object SAM scores without relying on object list position."""
+    result: Dict[str, List[Dict[str, Optional[float]]]] = {}
+    for annotation_index, annotation in enumerate(annotations):
+        object_ids = annotation_to_obj_ids.get(annotation_index, [])
+        if len(object_ids) != 1:
+            continue
+        object_id = int(object_ids[0])
+        records = []
+        for frame_idx in sorted(video_segments):
+            metrics = video_segments[frame_idx].get("quality", {}).get(object_id)
+            if metrics is None:
+                continue
+            records.append({"frame_idx": int(frame_idx), **metrics})
+        result[annotation.object_name] = records
+    return result
 
 def save_segmentation_results(
     frame_folder: str,
@@ -382,7 +499,8 @@ if __name__ == "__main__":
     print("=" * 60)
 
     uvicorn.run(
-        "sam3_segment_api:app",
+        # Avoid reimporting the same-named legacy script in the SAM checkout.
+        app,
         host="0.0.0.0",
         port=8000,
         reload=False,

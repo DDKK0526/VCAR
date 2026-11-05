@@ -1,3 +1,11 @@
+"""Center projection and voting shared by training and arbitrary-view queries.
+
+Use project_query_centers to retain coarse-aligned depth/pixel evidence without
+changing mask_inverse's labels, rounding convention, or two-value interface.
+"""
+
+from dataclasses import dataclass
+
 import torch
 import torch.nn.functional as F
 import numpy as np
@@ -21,7 +29,16 @@ def project_to_2d(viewpoint_camera, points3D):
     return point_image
 
 
-def mask_inverse(xyz, viewpoint_camera, sam_mask):
+@dataclass(frozen=True)
+class QueryCenterProjection:
+    """Foreground center rows in source-model order, not rendered visibility."""
+
+    indices: torch.Tensor
+    camera_depths: torch.Tensor
+    pixel_xy: torch.Tensor
+
+
+def _mask_center_projection(xyz, viewpoint_camera, sam_mask):
     """Inverse project 2D mask to 3D space
        use full 4x4 world_view_transform to calculate camera coordinates Z>0
     """
@@ -58,7 +75,19 @@ def mask_inverse(xyz, viewpoint_camera, sam_mask):
     point_mask[valid_mask] = sam_mask[point_image[valid_mask, 1], point_image[valid_mask, 0]]
 
     indices_mask = torch.where(point_mask == 1)[0]
-    return point_mask, indices_mask
+    return point_mask, indices_mask, depth, point_image
+
+
+def mask_inverse(xyz, viewpoint_camera, sam_mask):
+    """Return legacy center labels and foreground source indices unchanged."""
+    point_mask, indices, _, _ = _mask_center_projection(xyz, viewpoint_camera, sam_mask)
+    return point_mask, indices
+
+
+def project_query_centers(xyz, viewpoint_camera, sam_mask):
+    """Select the same pool as one-view threshold-zero voting, projecting once."""
+    _, indices, depths, pixels = _mask_center_projection(xyz, viewpoint_camera, sam_mask)
+    return QueryCenterProjection(indices, depths[indices], pixels[indices].to(torch.int32))
 
 
 def ensemble(multiview_masks, threshold=0.7):

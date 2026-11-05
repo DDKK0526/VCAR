@@ -1,167 +1,75 @@
-# VCAR Installation and Usage
+# VCAR installation
 
-VCAR is an interactive 3D Gaussian Splatting segmentation tool. It renders 3DGS training views, sends the rendered frames to a local SAM3 video segmentation service, projects the 2D masks back to 3D Gaussian points, and saves segmented foreground/background PLY files.
-
-The main workflow is:
-
-1. Start the SAM3 API server.
-2. Start the Gradio interface.
-3. Load a trained 3DGS model path.
-4. Select a rendered view and annotate with text, points, or box.
-5. Run two-round 3DGS segmentation and optional post-processing.
+[English overview](README.md) · [中文介绍](README.zh-CN.md)
 
 ## Environment
 
-The tested environment is:
+The reference development environment is Linux with Python 3.12, CUDA toolkit 11.8, PyTorch 2.7.0+cu118, torchvision 0.22.0+cu118, torchaudio 2.7.0+cu118, gsplat 1.5.3, Viser 1.1.0 and Transformers 5.7.0. These versions describe the working development environment, not a newly rebuilt clean-environment test.
 
-- Python 3.12
-- CUDA 11.8
-- PyTorch 2.7.0 with CUDA 11.8
-
-```shell
+```bash
+git clone https://github.com/DDKK0526/VCAR.git
+cd VCAR
 conda create -n VCAR python=3.12 -y
 conda activate VCAR
-pip install torch==2.7.0 torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
+python -m pip install 'setuptools<82' wheel ninja
+python -m pip install torch==2.7.0 torchvision==0.22.0 torchaudio==2.7.0 \
+  --index-url https://download.pytorch.org/whl/cu118
 ```
 
-## Install SAM3
+Use the VCAR environment for the commands below.
 
-Clone SAM3 into this project root and install it in editable mode.
+## SAM3 and Gaussian Splatting
 
-```shell
-git clone https://github.com/facebookresearch/sam3.git
-cd sam3
-git checkout a51b9f498c84824a94702cc289ed75d9cc544c64
-pip install -e .
-pip install modelscope
-modelscope download --model facebook/sam3 --local_dir ./weights
-cp ../sam3_segment_api.py ./sam3_segment_api.py
-cd ..
-```
+Clone the upstream repositories into the VCAR root and use the revisions below. The Python import paths assume the directory names `sam3` and `gaussiansplatting`.
 
-Run `sam3_segment_api.py` from inside `sam3`, so `./weights/sam3.pt` resolves correctly.
+```bash
+git clone https://github.com/facebookresearch/sam3.git sam3
+git -C sam3 checkout a51b9f498c84824a94702cc289ed75d9cc544c64
+python -m pip install -e ./sam3
 
-## Install Gaussian Splatting Dependencies
-
-Clone the official Gaussian Splatting repository and rename it to `gaussiansplatting`.
-
-```shell
-git clone https://github.com/graphdeco-inria/gaussian-splatting --recursive
-mv gaussian-splatting gaussiansplatting
+git clone --recursive https://github.com/graphdeco-inria/gaussian-splatting.git gaussiansplatting
 git -C gaussiansplatting checkout 54c035f7834b564019656c3e3fcc3646292f727d
 git -C gaussiansplatting submodule update --init --recursive
-cd gaussiansplatting/submodules
-pip install --no-build-isolation ./diff-gaussian-rasterization
-pip install --no-build-isolation ./simple-knn
-cd ../..
+python -m pip install --no-build-isolation ./gaussiansplatting/submodules/diff-gaussian-rasterization
+python -m pip install --no-build-isolation ./gaussiansplatting/submodules/simple-knn
+
+python -m pip install -r requirements.txt
 ```
 
-## Install Python Packages
+Apply `requirements.txt` after installing SAM3. It includes the runtime imports needed by the SAM service and DINO screening, and keeps NumPy below 2, both OpenCV distributions at 4.8.0.76, and setuptools below 82. The pinned SAM3 builder still imports `pkg_resources`. Avoid subsequently upgrading these packages independently of the CUDA extensions.
 
-```shell
-pip install -r requirements.txt
+### SAM3 weights
+
+Official source: [SAM3 repository](https://github.com/facebookresearch/sam3) · [Hugging Face weights](https://huggingface.co/facebook/sam3). Request access on the Hugging Face model page, then log in and download `sam3.pt` to **`sam3/weights/sam3.pt`**:
+
+```bash
+hf auth login
+hf download facebook/sam3 sam3.pt --local-dir ./sam3/weights
 ```
 
+Alternatively, download from [ModelScope](https://modelscope.cn/models/facebook/sam3) to the same directory:
 
-## Usage
-
-### 1. Start the SAM3 API server
-
-Open a terminal and run:
-
-```shell
-conda activate VCAR
-cd /path/to/VCAR/sam3
-python sam3_segment_api.py
+```bash
+python -m pip install modelscope
+modelscope download --model facebook/sam3 --local_dir ./sam3/weights
 ```
 
-The server runs at:
+### DINOv3 weights
 
-```text
-http://localhost:8000
+Download a Transformers-format [facebook/dinov3-vitl16-pretrain-lvd1689m checkpoint](https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m). Access requires accepting the model provider's conditions on its model page. After access is granted:
+
+```bash
+hf auth login
+hf download facebook/dinov3-vitl16-pretrain-lvd1689m \
+  --local-dir ./checkpoints/dinov3-vitl16-pretrain-lvd1689m
 ```
 
-You can check the API page at:
+Alternatively, download from [ModelScope](https://www.modelscope.cn/models/facebook/dinov3-vitl16-pretrain-lvd1689m) to the same directory:
 
-```text
-http://localhost:8000/docs
+```bash
+python -m pip install modelscope
+modelscope download --model facebook/dinov3-vitl16-pretrain-lvd1689m \
+  --local_dir ./checkpoints/dinov3-vitl16-pretrain-lvd1689m
 ```
 
-### 2. Start the Gradio interface
-
-Open another terminal and run:
-
-```shell
-conda activate VCAR
-cd /path/to/VCAR
-export PYTHONPATH="$PWD:$PWD/gaussiansplatting:$PYTHONPATH"
-# Optional:
-# export VCAR_DEFAULT_MODEL_PATH="/path/to/trained-3dgs-output"
-# export VCAR_DEFAULT_SOURCE_PATH="/path/to/source-scene"
-# export VCAR_ALLOWED_PATHS="/path/to/datasets:/path/to/outputs"
-python seg_iter_gradio.py
-```
-
-The Gradio interface runs at:
-
-```text
-http://localhost:7860
-```
-
-## Input Model Path
-
-In the Gradio interface, set both the trained 3DGS model path and its original
-source scene path. The explicit source path overrides the machine-specific
-absolute `source_path` often stored in `cfg_args`.
-
-The model directory should contain:
-
-```text
-cfg_args
-point_cloud/iteration_30000/point_cloud.ply
-```
-
-For example:
-
-```text
-/path/to/trained-3dgs-output
-```
-
-## Outputs
-
-Each segmentation run creates an output folder under the model path:
-
-```text
-<model_path>/<object_name>-YYYY-MM-DD-HH-MM/
-```
-
-Important output files include:
-
-```text
-coarse.ply
-fine.ply
-segment.ply
-background.ply
-compression.ply
-outlier.ply
-segmentation_params.json
-sam_frame_mapping.json
-sam_frame_mapping_round1.json
-sam_frame_mapping_round2.json
-multiview_masks.pkl
-render_segment/
-render_mask_segment/
-```
-
-`segment.ply` is always the latest foreground segmentation result.
-The latest and round-specific `sam_frame_mapping*.json` manifests preserve
-the camera identity of frames renumbered after iterative empty-frame
-filtering. The Round 2 manifest is created only when Round 2 runs.
-
-## Notes
-
-- Text prompts and point/box prompts are not mixed in one SAM3 API request.
-- The SAM3 API must keep running while Gradio performs segmentation.
-- If the SAM3 server cannot find weights, confirm that `sam3/weights/sam3.pt` exists and that the server was started from the `sam3` directory.
-- If Python cannot import Gaussian Splatting modules, confirm that `PYTHONPATH` includes both the project root and `gaussiansplatting`.
-- The project assumes CUDA is available for 3DGS rendering and mask projection.
+The interactive viewer enables DINO local foreground checking by default. Pass this directory with `--dino-model-path` (or set `VCAR_DINOV3_MODEL_PATH`), or turn the option off in the interface if you do not need it.

@@ -197,6 +197,97 @@ def render_gsplat_camera(gaussians, camera, width, height,
     
     return render_image, alphas, meta
 
+
+def query_render_contributions(
+    gaussians, camera_spec, mask, foreground_points=(), max_dimension=1024,
+):
+    """Integrate occlusion-aware Gaussian contributions under a trusted mask.
+
+    Color derivatives yield sum(T * alpha), including each splat's footprint.
+    Only synthetic colors require gradients; model/training gradients are never
+    touched. A second channel gives equally weighted positive-point evidence.
+    The bounded resolution avoids another full-resolution scene backward pass.
+    Returns an [N, 2] tensor: mask contribution and positive-point contribution.
+    """
+    import cv2
+
+    scale = min(1.0, max_dimension / max(camera_spec.width, camera_spec.height))
+    width = max(1, round(camera_spec.width * scale))
+    height = max(1, round(camera_spec.height * scale))
+    foreground = cv2.resize(
+        (np.asarray(mask) > 0).astype(np.uint8), (width, height),
+        interpolation=cv2.INTER_NEAREST,
+    )
+    if not foreground.any():
+        raise ValueError("The query mask is too small to estimate visible target support")
+    point_mask = np.zeros((height, width), dtype=np.float32)
+    radius = max(2, round(min(width, height) * 0.005))
+    for x, y in foreground_points:
+        patch = np.zeros_like(point_mask)
+        center = (
+            round(x * width / camera_spec.width),
+            round(y * height / camera_spec.height),
+        )
+        cv2.circle(patch, center, radius, 1.0, -1)
+        patch *= foreground
+        if patch.sum() > 0:
+            point_mask += patch / patch.sum()
+
+    return _render_pixel_contributions(
+        gaussians, camera_spec, np.stack([foreground, point_mask], axis=-1)
+    )
+
+
+def mask_render_evidence(gaussians, camera_spec, mask, max_dimension=1024):
+    """Return mask and total visible T*alpha mass per Gaussian, in render pixels.
+
+    Visibility is relative to the coarse model shown to SAM. This measures
+    actual splat footprints, not just projected centers; near-zero mass is
+    insufficient evidence for either a positive or a negative vote.
+    """
+    import cv2
+
+    scale = min(1.0, max_dimension / max(camera_spec.width, camera_spec.height))
+    width = max(1, round(camera_spec.width * scale))
+    height = max(1, round(camera_spec.height * scale))
+    foreground = cv2.resize(
+        (np.asarray(mask) > 0).astype(np.float32), (width, height),
+        interpolation=cv2.INTER_NEAREST,
+    )
+    return _render_pixel_contributions(
+        gaussians, camera_spec,
+        np.stack([foreground, np.ones_like(foreground)], axis=-1),
+    )
+
+
+def _render_pixel_contributions(gaussians, camera_spec, pixel_weights):
+    """Integrate fixed image channels without modifying any model gradients."""
+    height, width, channels = pixel_weights.shape
+    device = gaussians.get_xyz.device
+    # Some callers run inference_mode; saved tensors for the color backward
+    # must be normal tensors even when the model was loaded in that context.
+    with torch.inference_mode(False), torch.enable_grad():
+        def fixed(tensor):
+            tensor = tensor.detach()
+            return tensor.clone() if torch.is_inference(tensor) else tensor
+
+        means = fixed(gaussians.get_xyz)
+        colors = torch.zeros((len(means), channels), device=device, requires_grad=True)
+        intrinsics = np.array(camera_spec.intrinsics, copy=True)
+        intrinsics[0] *= width / camera_spec.width
+        intrinsics[1] *= height / camera_spec.height
+        pixels, _, _ = rasterization(
+            means, fixed(gaussians.get_rotation), fixed(gaussians.get_scaling),
+            fixed(gaussians.get_opacity).reshape(-1), colors,
+            torch.tensor(camera_spec.world_to_camera, device=device)[None],
+            torch.tensor(intrinsics, device=device)[None], width, height,
+            near_plane=camera_spec.znear, far_plane=camera_spec.zfar,
+        )
+        objective = (pixels[0] * torch.as_tensor(pixel_weights, dtype=colors.dtype, device=device)).sum()
+        contributions, = torch.autograd.grad(objective, colors)
+    return contributions.detach().clamp_min_(0)
+
+
 def build_virtual_camera(intrinsics, world_to_camera, image_width, image_height, znear, zfar, custom_id=None, device="cuda"):
     """
     Build a VirtualCamera from camera intrinsic and world-to-camera matrices.
