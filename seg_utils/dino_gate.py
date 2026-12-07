@@ -1,20 +1,27 @@
-"""Optional Query-conditioned DINOv3 filtering for supplemental mask positives.
+"""Query-conditioned DINOv3 three-zone mask construction for multi-view completion.
 
-Create one ``DinoLocalPositiveGate`` per segmentation, fit it on the native
-Query RGB and mask, then filter supplemental masks before rendering positive
-evidence. Keep the original masks for negative evidence and never filter the
-Query itself. This module does not add background votes or expand masks.
+Usage:
+    gate = DinoLocalPositiveGate(model_path, device="cuda")
+    gate.fit(query_rgb, query_mask, query_camera, support)
+    gated_mask, info = gate.filter_mask(
+        rgb, raw_mask, camera, threshold=0.50, negative_exempt_threshold=0.85
+    )
+    tz = gate.build_three_zone_mask(raw_mask, gated_mask, allows_negative=True)
 
-Weights must already exist locally. Set ``VCAR_DINOV3_MODEL_PATH`` or pass a
-model directory explicitly; loading never downloads models. The frozen
-backbone uses a 384-pixel crop of the trusted support box with a 20% margin.
-Only confident Query patches train the small regularized linear head.
-Pixels outside the evaluated crop retain their original mask membership.
+Each non-Query view is partitioned into three mutually consistent pixel zones:
+  - positive: SAM foreground pixels confirmed by the Query-trained DINO head (p > threshold).
+  - ignore:   DINO-withdrawn SAM positives (raw & p <= threshold) plus high-confidence
+              DINO negative exemptions (~raw & p >= negative_exempt_threshold).
+  - negative: Trusted exterior (~raw & ~exempt) on negative-capable views; empty on
+              positive-only views.
+
+Weights must exist locally; loading never downloads models from the network.
 """
 
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import dataclass
 from importlib.util import find_spec
 from itertools import product
 import hashlib
@@ -23,6 +30,7 @@ import os
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
+import cv2
 import numpy as np
 from PIL import Image
 import torch
@@ -34,11 +42,130 @@ if TYPE_CHECKING:
 
 
 DEFAULT_DINO_MODEL_PATH = str(
-    Path.home() / "projects/dinov3/dinov3-vitl16-pretrain-lvd1689m"
+    Path(__file__).resolve().parents[1] / "checkpoints" / "dinov3-vitl16-pretrain-lvd1689m"
 )
+DEFAULT_DINO_POS_THRESHOLD = 0.50
+DEFAULT_NEG_EXEMPT_THRESHOLD = 0.85
 DINO_GATE_VERSION = "dino_local_positive_v1"
 _IMAGE_SIZE = 384
 _MINIMUM_CLASS_PATCHES = 4
+
+
+@dataclass(frozen=True)
+class ThreeZoneMask:
+    """Pixel-aligned SAM and DINO three-zone supervision masks for one view."""
+
+    raw: np.ndarray
+    positive: np.ndarray
+    negative: np.ndarray
+    exempt: np.ndarray
+    allows_negative: bool
+    dino_prob: np.ndarray | None = None
+
+    @property
+    def allowed_foreground(self) -> np.ndarray:
+        """Pixels that must not be penalized as exterior overflow (raw | exempt)."""
+        return self.raw | self.exempt
+
+    @property
+    def ignore(self) -> np.ndarray:
+        """Uncertain pixels excluded from both positive and negative supervision."""
+        return (self.raw & ~self.positive) | self.exempt
+
+    def resize(self, width: int, height: int) -> "ThreeZoneMask":
+        """Resize boolean masks with nearest-neighbor and probability map linearly."""
+        if self.raw.shape == (height, width):
+            return self
+        size = (int(width), int(height))
+
+        def _resize_bool(mask: np.ndarray) -> np.ndarray:
+            return (
+                cv2.resize(
+                    mask.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST
+                )
+                > 0
+            )
+
+        raw = _resize_bool(self.raw)
+        positive = _resize_bool(self.positive) & raw
+        exempt = _resize_bool(self.exempt) & ~raw
+        negative = (~raw & ~exempt) if self.allows_negative else np.zeros_like(raw)
+        prob = None
+        if self.dino_prob is not None:
+            prob = cv2.resize(
+                self.dino_prob.astype(np.float32),
+                size,
+                interpolation=cv2.INTER_LINEAR,
+            )
+        return ThreeZoneMask(
+            raw=raw,
+            positive=positive,
+            negative=negative,
+            exempt=exempt,
+            allows_negative=self.allows_negative,
+            dino_prob=prob,
+        )
+
+
+def upsample_patch_probability(
+    view_patches: dict[str, np.ndarray] | None,
+    height: int,
+    width: int,
+) -> np.ndarray | None:
+    """Project DINO 24x24 crop scores back to full native image coordinates."""
+    if view_patches is None or "scores" not in view_patches or "crop" not in view_patches:
+        return None
+    x0, y0, x1, y1 = (int(v) for v in np.asarray(view_patches["crop"]).tolist())
+    if x1 <= x0 or y1 <= y0:
+        return None
+    scores = torch.as_tensor(view_patches["scores"], dtype=torch.float32).view(
+        1, 1, *view_patches["scores"].shape
+    )
+    crop_prob = (
+        F.interpolate(
+            scores, size=(y1 - y0, x1 - x0), mode="bilinear", align_corners=False
+        )[0, 0]
+        .cpu()
+        .numpy()
+    )
+    full_prob = np.zeros((height, width), dtype=np.float32)
+    full_prob[y0:y1, x0:x1] = crop_prob
+    return full_prob
+
+
+def build_three_zone_mask(
+    raw_mask: np.ndarray,
+    gated_mask: np.ndarray | None = None,
+    exempt_mask: np.ndarray | None = None,
+    *,
+    allows_negative: bool = True,
+    dino_prob: np.ndarray | None = None,
+    neg_exempt_threshold: float = DEFAULT_NEG_EXEMPT_THRESHOLD,
+) -> ThreeZoneMask:
+    """Construct a ThreeZoneMask from raw SAM mask and optional DINO gated/exempt masks."""
+    raw = np.asarray(raw_mask) > 0
+    if gated_mask is not None:
+        positive = (np.asarray(gated_mask) > 0) & raw
+    else:
+        positive = raw.copy()
+
+    if exempt_mask is not None:
+        exempt = (np.asarray(exempt_mask) > 0) & ~raw
+    elif dino_prob is not None:
+        prob_arr = np.asarray(dino_prob, dtype=np.float32)
+        exempt = (~raw) & (prob_arr > 0.0) & (prob_arr >= float(neg_exempt_threshold))
+    else:
+        exempt = np.zeros_like(raw, dtype=bool)
+
+    negative = (~raw & ~exempt) if allows_negative else np.zeros_like(raw, dtype=bool)
+    return ThreeZoneMask(
+        raw=raw,
+        positive=positive,
+        negative=negative,
+        exempt=exempt,
+        allows_negative=allows_negative,
+        dino_prob=dino_prob,
+    )
 
 
 def validate_dino_model_path(path: str | None = None) -> Path:
@@ -58,18 +185,24 @@ def validate_dino_model_path(path: str | None = None) -> Path:
     if config.get("model_type") != "dinov3_vit":
         raise ValueError("DINO local filtering requires a DINOv3 ViT checkpoint")
     weight_names = (
-        "model.safetensors", "model.safetensors.index.json",
-        "pytorch_model.bin", "pytorch_model.bin.index.json",
+        "model.safetensors",
+        "model.safetensors.index.json",
+        "pytorch_model.bin",
+        "pytorch_model.bin.index.json",
     )
     if not any((model_path / name).is_file() for name in weight_names):
         raise ValueError(f"DINOv3 model directory has no local model weights: {model_path}")
     if find_spec("transformers") is None:
-        raise RuntimeError("DINOv3 filtering requires transformers; disable the option or install it")
+        raise RuntimeError(
+            "DINOv3 filtering requires transformers; disable the option or install it"
+        )
     return model_path
 
 
 def _validate_arrays(
-    rgb: np.ndarray, mask: np.ndarray, camera: CameraSpec,
+    rgb: np.ndarray,
+    mask: np.ndarray,
+    camera: CameraSpec,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Keep RGB, mask and camera in the same native image coordinates."""
     rgb = np.asarray(rgb)
@@ -85,11 +218,13 @@ def _validate_arrays(
 
 
 def _crop_bounds(
-    camera: CameraSpec, support: ObjectSupport,
+    camera: CameraSpec,
+    support: ObjectSupport,
 ) -> tuple[int, int, int, int] | None:
     """Project trusted support rather than letting predicted masks choose crops."""
     corners = np.asarray(
-        list(product(*zip(support.bbox_min, support.bbox_max))), dtype=np.float32,
+        list(product(*zip(support.bbox_min, support.bbox_max))),
+        dtype=np.float32,
     )
     transform = camera.world_to_camera
     xyz = corners @ transform[:3, :3].T + transform[:3, 3]
@@ -117,23 +252,35 @@ def _crop_bounds(
 class DinoLocalPositiveGate:
     """A frozen DINO backbone and a per-Query weakly supervised patch head."""
 
-    def __init__(self, model_path: Path, device: torch.device | str, *, backbone=None) -> None:
+    def __init__(
+        self, model_path: Path, device: torch.device | str, *, backbone=None
+    ) -> None:
         self.model_path = validate_dino_model_path(str(model_path))
         self.device = torch.device(device)
         self._support: ObjectSupport | None = None
         self._head: torch.nn.Linear | None = None
-        self._fit_diagnostics: dict[str, Any] = {"status": "skipped", "reason": "not_fitted"}
+        self._fit_diagnostics: dict[str, Any] = {
+            "status": "skipped",
+            "reason": "not_fitted",
+        }
         self.training_patches = None
         self.view_patches = None
+        self.last_exempt_mask: np.ndarray | None = None
+        self.last_dino_prob: np.ndarray | None = None
         try:
             if backbone is None:
                 from transformers import AutoModel
 
                 # Only initialization touches ambient RNG; never retain a Query head.
                 with torch.random.fork_rng(devices=self._rng_devices()):
-                    backbone = AutoModel.from_pretrained(
-                        str(self.model_path), local_files_only=True,
-                    ).to(self.device).eval()
+                    backbone = (
+                        AutoModel.from_pretrained(
+                            str(self.model_path),
+                            local_files_only=True,
+                        )
+                        .to(self.device)
+                        .eval()
+                    )
             self._model = backbone
         except Exception as error:
             raise RuntimeError(
@@ -145,10 +292,14 @@ class DinoLocalPositiveGate:
             raise ValueError("DINOv3 patch size must divide the 384-pixel input")
         self._grid_size = _IMAGE_SIZE // self._patch_size
         self._mean = torch.tensor(
-            [0.485, 0.456, 0.406], device=self.device, dtype=torch.float32,
+            [0.485, 0.456, 0.406],
+            device=self.device,
+            dtype=torch.float32,
         ).view(1, 3, 1, 1)
         self._std = torch.tensor(
-            [0.229, 0.224, 0.225], device=self.device, dtype=torch.float32,
+            [0.229, 0.224, 0.225],
+            device=self.device,
+            dtype=torch.float32,
         ).view(1, 3, 1, 1)
 
     def _rng_devices(self) -> list[int]:
@@ -158,10 +309,17 @@ class DinoLocalPositiveGate:
         return [torch.cuda.current_device() if index is None else index]
 
     def _extract_features(
-        self, rgb: np.ndarray, crop: tuple[int, int, int, int],
+        self,
+        rgb: np.ndarray,
+        crop: tuple[int, int, int, int],
     ) -> torch.Tensor:
-        image = Image.fromarray(rgb).crop(crop).resize(
-            (_IMAGE_SIZE, _IMAGE_SIZE), Image.Resampling.BICUBIC,
+        image = (
+            Image.fromarray(rgb)
+            .crop(crop)
+            .resize(
+                (_IMAGE_SIZE, _IMAGE_SIZE),
+                Image.Resampling.BICUBIC,
+            )
         )
         pixels = torch.from_numpy(np.asarray(image).copy()).to(self.device)
         pixels = pixels.permute(2, 0, 1).unsqueeze(0).float() / 255
@@ -172,13 +330,16 @@ class DinoLocalPositiveGate:
             result = self._model(pixel_values=(pixels - self._mean) / self._std)
             first_patch = 1 + int(self._model.config.num_register_tokens)
             features = result.last_hidden_state[0, first_patch:]
-            if len(features) != self._grid_size ** 2:
+            if len(features) != self._grid_size**2:
                 raise ValueError("DINOv3 returned an unexpected spatial patch grid")
             return F.normalize(features.float(), dim=-1)
 
     def fit(
-        self, query_rgb: np.ndarray, query_mask: np.ndarray,
-        camera: CameraSpec, support: ObjectSupport,
+        self,
+        query_rgb: np.ndarray,
+        query_mask: np.ndarray,
+        camera: CameraSpec,
+        support: ObjectSupport,
     ) -> dict[str, Any]:
         """Fit from confident Query labels, or preserve all masks if insufficient."""
         rgb, mask = _validate_arrays(query_rgb, query_mask, camera)
@@ -187,9 +348,12 @@ class DinoLocalPositiveGate:
         self.training_patches = None
         crop = _crop_bounds(camera, support)
         diagnostics: dict[str, Any] = {
-            "status": "skipped", "version": DINO_GATE_VERSION,
-            "model_path": str(self.model_path), "weak_labels": True,
-            "seed": 42, "crop": list(crop) if crop else None,
+            "status": "skipped",
+            "version": DINO_GATE_VERSION,
+            "model_path": str(self.model_path),
+            "weak_labels": True,
+            "seed": 42,
+            "crop": list(crop) if crop else None,
         }
         config_path = self.model_path / "config.json"
         if config_path.is_file():
@@ -197,8 +361,11 @@ class DinoLocalPositiveGate:
                 config_path.read_bytes(),
             ).hexdigest()
             diagnostics["model_weight_files"] = [
-                {"name": path.name, "bytes": path.stat().st_size,
-                 "mtime_ns": path.stat().st_mtime_ns}
+                {
+                    "name": path.name,
+                    "bytes": path.stat().st_size,
+                    "mtime_ns": path.stat().st_mtime_ns,
+                }
                 for path in sorted(self.model_path.glob("*.safetensors"))
             ]
         if crop is None:
@@ -206,8 +373,13 @@ class DinoLocalPositiveGate:
             self._fit_diagnostics = diagnostics
             return diagnostics.copy()
 
-        mask_image = Image.fromarray(mask).crop(crop).resize(
-            (_IMAGE_SIZE, _IMAGE_SIZE), Image.Resampling.NEAREST,
+        mask_image = (
+            Image.fromarray(mask)
+            .crop(crop)
+            .resize(
+                (_IMAGE_SIZE, _IMAGE_SIZE),
+                Image.Resampling.NEAREST,
+            )
         )
         weights = torch.from_numpy(
             (np.asarray(mask_image) > 0).astype(np.float32),
@@ -219,27 +391,27 @@ class DinoLocalPositiveGate:
         labels_grid[foreground.numpy()] = 1
         labels_grid[background.numpy()] = 0
         self.training_patches = {
-            "crop": np.asarray(crop), "image_size": np.asarray([camera.width, camera.height]),
+            "crop": np.asarray(crop),
+            "image_size": np.asarray([camera.width, camera.height]),
             "labels": labels_grid.reshape(self._grid_size, self._grid_size),
             "mask_fraction": weights.numpy().reshape(self._grid_size, self._grid_size),
         }
         positive_count = int(foreground.sum())
         negative_count = int(background.sum())
-        diagnostics.update({
-            "positive_training_patches": positive_count,
-            "negative_training_patches": negative_count,
-            "training_patches": positive_count + negative_count,
-            "minimum_class_patches": _MINIMUM_CLASS_PATCHES,
-        })
+        diagnostics.update(
+            {
+                "positive_training_patches": positive_count,
+                "negative_training_patches": negative_count,
+                "training_patches": positive_count + negative_count,
+                "minimum_class_patches": _MINIMUM_CLASS_PATCHES,
+            }
+        )
         if min(positive_count, negative_count) < _MINIMUM_CLASS_PATCHES:
             diagnostics["reason"] = "insufficient_query_patches"
             self._fit_diagnostics = diagnostics
             return diagnostics.copy()
 
         features = self._extract_features(rgb, crop)
-        # A Viser caller may already run under inference_mode/no_grad. The
-        # small head alone needs normal tensors and autograd; the backbone
-        # remains frozen. fork_rng prevents changing later algorithm seeds.
         with torch.inference_mode(False), torch.enable_grad():
             selected = (foreground | background).to(self.device)
             training = features.detach().clone()[selected]
@@ -249,19 +421,25 @@ class DinoLocalPositiveGate:
                 if self.device.type == "cuda":
                     torch.cuda.default_generators[self._rng_devices()[0]].manual_seed(42)
                 head = torch.nn.Linear(
-                    training.shape[-1], 1, device=self.device, dtype=torch.float32,
+                    training.shape[-1],
+                    1,
+                    device=self.device,
+                    dtype=torch.float32,
                 )
                 torch.nn.init.zeros_(head.weight)
                 torch.nn.init.zeros_(head.bias)
                 optimizer = torch.optim.Adam(head.parameters(), lr=0.03)
                 positive_weight = torch.tensor(
-                    negative_count / positive_count, device=self.device,
+                    negative_count / positive_count,
+                    device=self.device,
                 )
                 for _ in range(400):
                     optimizer.zero_grad()
                     logits = head(training).flatten()
                     loss = F.binary_cross_entropy_with_logits(
-                        logits, labels, pos_weight=positive_weight,
+                        logits,
+                        labels,
+                        pos_weight=positive_weight,
                     )
                     loss = loss + 0.001 * head.weight.square().mean()
                     loss.backward()
@@ -270,30 +448,55 @@ class DinoLocalPositiveGate:
         with torch.inference_mode():
             predictions = self._head(training).flatten() > 0
             accuracy = (predictions == (labels > 0.5)).float().mean().item()
-            self.training_patches["scores"] = torch.sigmoid(self._head(features)).reshape(
-                self._grid_size, self._grid_size).cpu().numpy()
-        diagnostics.update({
-            "status": "ready", "query_patch_training_accuracy": accuracy,
-            "crop_pixel_fraction": (crop[2] - crop[0]) * (crop[3] - crop[1])
-            / (camera.width * camera.height),
-        })
+            self.training_patches["scores"] = (
+                torch.sigmoid(self._head(features))
+                .reshape(self._grid_size, self._grid_size)
+                .cpu()
+                .numpy()
+            )
+        diagnostics.update(
+            {
+                "status": "ready",
+                "query_patch_training_accuracy": accuracy,
+                "crop_pixel_fraction": (crop[2] - crop[0])
+                * (crop[3] - crop[1])
+                / (camera.width * camera.height),
+            }
+        )
         self._fit_diagnostics = diagnostics
         return diagnostics.copy()
 
     def filter_mask(
-        self, rgb: np.ndarray, mask: np.ndarray,
-        camera: CameraSpec, threshold: float,
+        self,
+        rgb: np.ndarray,
+        mask: np.ndarray,
+        camera: CameraSpec,
+        threshold: float,
+        negative_exempt_threshold: float = DEFAULT_NEG_EXEMPT_THRESHOLD,
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Remove low-confidence local positives; keep unevaluated pixels intact."""
+        """Remove low-confidence local positives and compute high-confidence negative exemptions."""
         if not np.isfinite(threshold) or not 0 <= threshold <= 1:
             raise ValueError("DINO positive threshold must be between 0 and 1")
+        if (
+            not np.isfinite(negative_exempt_threshold)
+            or not 0 <= negative_exempt_threshold <= 1
+        ):
+            raise ValueError("DINO negative-exempt threshold must be between 0 and 1")
         rgb, gated = _validate_arrays(rgb, mask, camera)
+        raw_bool = gated > 0
         self.view_patches = None
+        self.last_exempt_mask = np.zeros_like(gated, dtype=np.uint8)
+        self.last_dino_prob = None
         original_count = int(np.count_nonzero(gated))
         diagnostics: dict[str, Any] = {
-            "status": "skipped", "version": DINO_GATE_VERSION,
-            "threshold": threshold, "original_mask_pixels": original_count,
-            "removed_mask_pixels": 0, "crop": None,
+            "status": "skipped",
+            "version": DINO_GATE_VERSION,
+            "threshold": threshold,
+            "negative_exempt_threshold": float(negative_exempt_threshold),
+            "original_mask_pixels": original_count,
+            "removed_mask_pixels": 0,
+            "exempt_mask_pixels": 0,
+            "crop": None,
         }
         if getattr(camera, "source", None) == "query":
             diagnostics["reason"] = "trusted_query"
@@ -312,26 +515,52 @@ class DinoLocalPositiveGate:
             probability = torch.sigmoid(self._head(features).flatten())
             probability = probability.view(1, 1, self._grid_size, self._grid_size)
             self.view_patches = {
-                "crop": np.asarray(crop), "image_size": np.asarray([camera.width, camera.height]),
-                "scores": probability[0, 0].cpu().numpy().copy(), "threshold": np.asarray(threshold),
+                "crop": np.asarray(crop),
+                "image_size": np.asarray([camera.width, camera.height]),
+                "scores": probability[0, 0].cpu().numpy().copy(),
+                "threshold": np.asarray(threshold),
+                "exempt_threshold": np.asarray(negative_exempt_threshold),
             }
-            probability = F.interpolate(
-                probability, size=(y1 - y0, x1 - x0),
-                mode="bilinear", align_corners=False,
-            )[0, 0].cpu().numpy()
+            crop_prob = (
+                F.interpolate(
+                    probability,
+                    size=(y1 - y0, x1 - x0),
+                    mode="bilinear",
+                    align_corners=False,
+                )[0, 0]
+                .cpu()
+                .numpy()
+            )
+        full_prob = np.zeros((camera.height, camera.width), dtype=np.float32)
+        full_prob[y0:y1, x0:x1] = crop_prob
+        self.last_dino_prob = full_prob
+
         crop_mask = gated[y0:y1, x0:x1]
         evaluated_count = int(np.count_nonzero(crop_mask))
-        crop_mask[probability <= threshold] = 0
+        crop_mask[crop_prob <= threshold] = 0
         retained_count = int(np.count_nonzero(gated))
-        diagnostics.update({
-            "status": "ready", "crop": list(crop),
-            "crop_pixel_fraction": (x1 - x0) * (y1 - y0)
-            / (camera.width * camera.height),
-            "evaluated_mask_pixels": evaluated_count,
-            "evaluated_mask_fraction": evaluated_count / max(original_count, 1),
-            "retained_mask_pixels": retained_count,
-            "removed_mask_pixels": original_count - retained_count,
-        })
+
+        exempt_bool = np.zeros_like(raw_bool, dtype=bool)
+        exempt_bool[y0:y1, x0:x1] = (~raw_bool[y0:y1, x0:x1]) & (
+            crop_prob >= float(negative_exempt_threshold)
+        )
+        self.last_exempt_mask = exempt_bool.astype(np.uint8) * 255
+        exempt_count = int(exempt_bool.sum())
+
+        diagnostics.update(
+            {
+                "status": "ready",
+                "crop": list(crop),
+                "crop_pixel_fraction": (x1 - x0)
+                * (y1 - y0)
+                / (camera.width * camera.height),
+                "evaluated_mask_pixels": evaluated_count,
+                "evaluated_mask_fraction": evaluated_count / max(original_count, 1),
+                "retained_mask_pixels": retained_count,
+                "removed_mask_pixels": original_count - retained_count,
+                "exempt_mask_pixels": exempt_count,
+            }
+        )
         return gated, diagnostics
 
     def save_patch_diagnostics(self, path: Path, *, training: bool = False) -> None:

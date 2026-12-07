@@ -1,55 +1,60 @@
-"""Arbitrary-query segmentation with coarse-model six-face or ring completion.
+"""Six-stage arbitrary-query 3DGS segmentation pipeline.
 
-The pipeline does not require training cameras. The query mask creates an
-initial Gaussian candidate set and an explicitly ambiguous ray-depth profile.
-Support and spatial previews derive from that same center projection; raster
-contributions are still computed in the full source scene before slicing.
-The general path visits six query-relative faces in the coarse model. The
-large-building preset adds original-scene Query evidence and visible-background
-vetoes from a separate full-scene SAM pass. Elevated queries fall
-back to six-face sampling when the ring cannot form an angular voting core.
-Each SAM pass votes only in its own rendering domain. ABR is independent and
-off by default; interactive refinement uses the coarse-domain observations.
-Viewer runs borrow its original model under the renderer lock, including Query
-planning and background evidence. Offline runs own stage-scoped models instead.
-Borrowed models never enter saved/session state and are never released here.
-Helpers borrow models across rendering, SAM and voting. SAM should have enough
-separate or shared GPU capacity for this overlap.
-Optional DINO checks only supplemental positives; original masks and negative
-votes remain available. Changing its settings requires a new segmentation.
-Continuous voting optionally aggregates raw contributions over the entire
-coarse pool. Query contributions use the full scene; DINO withdrawals abstain.
-The original three-state votes remain the connectivity core evidence. Sidecar
-caches reuse renders and explicitly distinguish a missing full-scene Query.
+Pipeline stages:
+  1. Query coarse extraction & 3D support estimation (coarse.ply).
+  2. Adaptive six-face / ring view planning & artifact-aware directional curation.
+  3. DINOv3 three-zone mask construction & negative-exempt continuous voting (F0).
+  4. Upstream hidden-background & multi-view visual-hull stripping (F0 -> F1, fine.ply).
+  5. Occlusion-aware foreground edge refinement & collapsed-speck cleanup (segment.ply).
+  6. Two-stage background remnant cleanup: Exposure Cleanup + Fast 3-Layer Depth-Slab
+     Inpaint Contour Prune (background.ply).
 """
 
-from collections import deque
+from __future__ import annotations
+
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass, replace
-from itertools import product
+from dataclasses import asdict, dataclass, field, replace
 import json
+import os
 from pathlib import Path
 import shutil
+import tempfile
 from typing import Any, Optional
+import uuid
 
 import cv2
 import numpy as np
 import torch
 
 from gaussiansplatting.scene.gaussian_model import GaussianModel
-
-from seg_utils.boundary_compression import compute_boundary_compression_axes
+from seg_utils import continuous_voting, ownership
 from seg_utils.camera_registry import CameraRegistry
 from seg_utils.camera_types import CameraSpec
-from seg_utils import continuous_voting
-from seg_utils.ensemble_utils import ensemble, mask_inverse, project_query_centers
+from seg_utils.contour_prune import run_inpaint_contour_prune
+from seg_utils.dino_gate import (
+    DEFAULT_NEG_EXEMPT_THRESHOLD,
+    ThreeZoneMask,
+    build_three_zone_mask,
+    upsample_patch_probability,
+)
+from seg_utils.edge_refinement import (
+    apply_domain_abr,
+    refine_foreground_edges,
+    save_foreground_asset_ply,
+)
+from seg_utils.ensemble_utils import project_query_centers
 from seg_utils.gaussian_model_scope import BorrowedGaussianModel, GaussianModelScope
 from seg_utils.general_utils import (
     call_sam_video_segment,
     load_masks_from_folder,
-    save_background_gs,
     save_gs,
     validate_sam_service,
+)
+from seg_utils.hidden_bg_filter import filter_hidden_background
+from seg_utils.object_support import (
+    ObjectSupport,
+    SceneBounds,
+    estimate_scene_bounds,
 )
 from seg_utils.observations import (
     Observation,
@@ -57,18 +62,22 @@ from seg_utils.observations import (
     load_observation_manifest,
     save_observation_manifest,
 )
-from seg_utils.object_support import (
-    ObjectSupport,
-    SceneBounds,
-    estimate_scene_bounds,
-)
 from seg_utils.pipeline import SegmentationContext
 from seg_utils.query_support import QuerySupportEvidence
-from seg_utils.render_utils import mask_render_evidence, query_render_contributions, render_gsplat_camera
+from seg_utils.render_utils import (
+    _render_pixel_contributions,
+    mask_render_evidence,
+    query_render_contributions,
+    render_gsplat_camera,
+)
 from seg_utils.session import (
     ArbitraryViewConfig,
     SegmentationQuery,
     SegmentationSession,
+)
+from seg_utils.view_curation import (
+    curate_completion_views,
+    scale_camera_spec,
 )
 
 
@@ -79,13 +88,15 @@ COARSE_FILENAME = "coarse.ply"
 FINE_FILENAME = "fine.ply"
 COMPRESSION_FILENAME = "compression.ply"
 BACKGROUND_FILENAME = "background.ply"
-VOTES_FILENAME = "multiview_votes.npz"
-VOTE_CACHE_VERSION = 5
-COARSE_EVIDENCE_PROFILE = "coarse_visibility_v1"
-BUILDING_EVIDENCE_PROFILE = "rendered_query_full_scene_veto_v2"
-BACKGROUND_VETO_SEPARATION_DEGREES = 30.0
-CONNECTIVITY_SCALE_PERCENTILE = 75.0
-_NEIGHBOR_CELL_OFFSETS = tuple(product((-1, 0, 1), repeat=3))
+EVIDENCE_MAX_DIMENSION = 1024
+
+
+@dataclass
+class _OwnershipEvidenceCache:
+    """Retain one result's rendered ownership evidence on the CPU."""
+
+    binding: dict[str, Any] | None = None
+    evidence: ownership.ExposureEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -97,11 +108,48 @@ class ArbitraryPostprocessState:
     vote_source_path: Path
     baseline_path: Path
     planning_target: tuple[float, float, float]
+    fit_observations: tuple[Observation, ...] = ()
+    evidence_path: Optional[Path] = None
     votes_path: Optional[Path] = None
+    ownership_views: tuple[ownership.OwnershipView, ...] = ()
+    ownership_cache: _OwnershipEvidenceCache = field(
+        default_factory=_OwnershipEvidenceCache,
+        compare=False,
+        repr=False,
+    )
+
+    def resolve_baseline_path(self, params: dict[str, Any] | None = None) -> Path:
+        """Resolve a revision's baseline, with a fallback for legacy results."""
+        if params is None:
+            from seg_utils.result_diagnostics import resolve_active_result_dir
+
+            active_dir = resolve_active_result_dir(self.session.output_dir)
+            params = _load_result_params(active_dir)
+        if "baseline_path" not in params:
+            return self.baseline_path
+
+        relative = params["baseline_path"]
+        if (
+            not isinstance(relative, str)
+            or not relative.strip()
+            or Path(relative).is_absolute()
+        ):
+            raise ValueError(f"Invalid published baseline path: {relative!r}")
+        root = Path(self.session.output_dir).resolve()
+        path = (root / relative).resolve()
+        if path == root or not path.is_relative_to(root):
+            raise ValueError(
+                f"Published baseline path must be inside the result root: {relative}"
+            )
+        return path
 
     @property
     def supports_voting_update(self) -> bool:
-        return self.votes_path is not None
+        return (self.evidence_path is not None) or (self.votes_path is not None)
+
+    @property
+    def active_fit_observations(self) -> tuple[Observation, ...]:
+        return self.fit_observations if self.fit_observations else self.observations
 
 
 def _original_ply_path(ctx: SegmentationContext) -> Path:
@@ -117,7 +165,7 @@ def _load_gaussians(
     return gaussians
 
 
-def _source_model_scope(ctx, borrowed: BorrowedGaussianModel | None = None):
+def _source_model_scope(ctx: Any, borrowed: BorrowedGaussianModel | None = None):
     """Borrow the validated Viewer source or own an offline stage's model."""
     path = _original_ply_path(ctx)
     if borrowed is None:
@@ -127,7 +175,8 @@ def _source_model_scope(ctx, borrowed: BorrowedGaussianModel | None = None):
 
 
 def _release_cuda() -> None:
-    torch.cuda.empty_cache()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def inspect_scene_bounds(ctx: SegmentationContext) -> SceneBounds:
@@ -135,7 +184,7 @@ def inspect_scene_bounds(ctx: SegmentationContext) -> SceneBounds:
     gaussians = _load_gaussians(ctx)
     bounds = estimate_scene_bounds(gaussians.get_xyz)
     del gaussians
-    torch.cuda.empty_cache()
+    _release_cuda()
     return bounds
 
 
@@ -157,7 +206,7 @@ def render_camera_preview(
         backgrounds=ctx.background,
     )
     del gaussians, camera, alphas, render_meta
-    torch.cuda.empty_cache()
+    _release_cuda()
     return image
 
 
@@ -179,9 +228,7 @@ def _save_rgb(path: Path, image_rgb: np.ndarray) -> None:
 
 def _sam_prompt(query: SegmentationQuery) -> tuple[list, Optional[list]]:
     points = [[point[0], point[1], 1] for point in query.fg_points]
-    points.extend(
-        [[point[0], point[1], 0] for point in query.bg_points]
-    )
+    points.extend([[point[0], point[1], 0] for point in query.bg_points])
     boxes = [query.box] if query.box else None
     return points, boxes
 
@@ -197,11 +244,7 @@ def _call_sam(
         first_frame_idx=0,
         points=points,
         boxes=boxes,
-        text=(
-            query.text.strip()
-            if query.text and query.text.strip()
-            else None
-        ),
+        text=(query.text.strip() if query.text and query.text.strip() else None),
         object_name=query.object_name,
         api_url=f"{api_url.rstrip('/')}/segment",
     )
@@ -212,7 +255,9 @@ def _call_sam(
     try:
         mask_folder = result["result_paths"][query.object_name]["mask_folder"]
     except KeyError as error:
-        raise RuntimeError("SAM response did not contain the requested object") from error
+        raise RuntimeError(
+            "SAM response did not contain the requested object"
+        ) from error
     path = Path(mask_folder)
     if not path.is_dir():
         raise FileNotFoundError(f"SAM mask directory does not exist: {path}")
@@ -240,25 +285,25 @@ def _call_sam(
                 f"SAM frame_quality contains duplicate frame {frame_idx}"
             )
         metrics: dict[str, float | None] = {}
-        for field in (
+        for field_name in (
             "predicted_iou",
             "effective_iou",
             "object_probability",
         ):
-            value = raw_record.get(field)
+            value = raw_record.get(field_name)
             if value is None:
-                metrics[field] = None
+                metrics[field_name] = None
                 continue
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise RuntimeError(
-                    f"SAM frame_quality frame {frame_idx} has invalid {field}"
+                    f"SAM frame_quality frame {frame_idx} has invalid {field_name}"
                 )
             numeric = float(value)
             if not np.isfinite(numeric) or not 0.0 <= numeric <= 1.0:
                 raise RuntimeError(
-                    f"SAM frame_quality frame {frame_idx} has out-of-range {field}"
+                    f"SAM frame_quality frame {frame_idx} has out-of-range {field_name}"
                 )
-            metrics[field] = numeric
+            metrics[field_name] = numeric
         quality_by_frame[frame_idx] = metrics
     return path, quality_by_frame
 
@@ -281,13 +326,22 @@ def _mask_is_usable(mask: np.ndarray, minimum_ratio: float) -> bool:
     return float((mask > 0).mean()) > minimum_ratio
 
 
-def _freeze_query_anchor(mask_folder: Path, initial: dict[str, Any], object_name: str) -> None:
+def _freeze_query_anchor(
+    mask_folder: Path,
+    initial: dict[str, Any],
+    object_name: str,
+) -> None:
     """Restore the accepted query mask in both persisted and voting evidence."""
     if mask_folder.resolve() == Path(initial["mask_folder"]).resolve():
         raise ValueError("Completion SAM must not overwrite the original query output")
     mask = (initial["query_observation"].mask > 0).astype(np.uint8)
-    zero_files = [path for path in mask_folder.iterdir()
-                  if path.suffix.lower() in {".jpg", ".png"} and path.stem.isdigit() and int(path.stem) == 0]
+    zero_files = [
+        path
+        for path in mask_folder.iterdir()
+        if path.suffix.lower() in {".jpg", ".png"}
+        and path.stem.isdigit()
+        and int(path.stem) == 0
+    ]
     if len(zero_files) > 1:
         raise ValueError("Completion SAM returned duplicate query mask files")
     mask_path = zero_files[0] if zero_files else mask_folder / "00000.jpg"
@@ -323,6 +377,54 @@ def _collect_observations(
     )
 
 
+def _target_identity_metrics(
+    observation: Observation,
+    support_xyz: np.ndarray,
+) -> dict[str, Any]:
+    """Check identity against trusted 3D support, independently of SAM's score."""
+    camera = observation.camera_spec
+    xyz = np.asarray(support_xyz, dtype=np.float32)
+    if (
+        xyz.ndim != 2
+        or xyz.shape[1] != 3
+        or not len(xyz)
+        or not np.isfinite(xyz).all()
+    ):
+        raise ValueError("Trusted support must contain finite 3D points")
+    points = xyz @ camera.world_to_camera[:3, :3].T + camera.world_to_camera[:3, 3]
+    front = points[:, 2] > camera.znear
+    projected = points @ camera.intrinsics.T
+    uv = projected[:, :2] / np.maximum(points[:, 2:3], 1e-8)
+    inside = (
+        front
+        & (uv[:, 0] >= 0)
+        & (uv[:, 0] < camera.width)
+        & (uv[:, 1] >= 0)
+        & (uv[:, 1] < camera.height)
+    )
+    coverage = 0.0
+    region_ratio = 0.0
+    if inside.any():
+        pixels = np.unique(np.floor(uv[inside]).astype(np.int64), axis=0)
+        coverage = float((observation.mask[pixels[:, 1], pixels[:, 0]] > 0).mean())
+        lo, hi = np.quantile(uv[inside], [0.01, 0.99], axis=0)
+        margin = np.maximum((hi - lo) * 0.35, 4.0)
+        lo = np.maximum(np.floor(lo - margin), 0).astype(int)
+        hi = np.minimum(
+            np.ceil(hi + margin) + 1, [camera.width, camera.height]
+        ).astype(int)
+        mask = observation.mask > 0
+        region_ratio = float(
+            mask[lo[1] : hi[1], lo[0] : hi[0]].sum() / max(int(mask.sum()), 1)
+        )
+    return {
+        "target_identity_check_applied": True,
+        "anchor_in_frame_ratio": float(inside.mean()),
+        "anchor_mask_coverage": coverage,
+        "mask_inside_target_region_ratio": region_ratio,
+    }
+
+
 def _mask_quality_metrics(
     observation: Observation,
     query_observation: Observation,
@@ -355,8 +457,7 @@ def _mask_quality_metrics(
     )
     expected_area_ratio = min(
         1.0,
-        query_area_ratio
-        * (query_distance / max(observation_distance, 1e-6)) ** 2,
+        query_area_ratio * (query_distance / max(observation_distance, 1e-6)) ** 2,
     )
     scale_ratio = area_ratio / max(expected_area_ratio, 1e-8)
 
@@ -370,10 +471,7 @@ def _mask_quality_metrics(
         if border_side_count >= 3:
             partial_reasons.append("mask_is_severely_cropped")
         predicted_iou = sam_quality.get("predicted_iou")
-        if (
-            predicted_iou is not None
-            and predicted_iou < predicted_iou_threshold
-        ):
+        if predicted_iou is not None and predicted_iou < predicted_iou_threshold:
             rejection_reasons.append("sam_predicted_iou_below_threshold")
         if support_xyz is not None:
             identity_metrics = _target_identity_metrics(observation, support_xyz)
@@ -383,12 +481,11 @@ def _mask_quality_metrics(
                 partial_reasons.append("mask_partially_covers_trusted_target")
             if identity_metrics["mask_inside_target_region_ratio"] < 0.5:
                 partial_reasons.append("mask_extends_beyond_trusted_target")
-            # Partial support cannot prescribe the full silhouette. However,
-            # a mask disjoint from both its points AND its expanded region
-            # supplies no target identity when the support is in frame.
-            if (identity_metrics["anchor_in_frame_ratio"] >= 0.5
-                    and identity_metrics["anchor_mask_coverage"] == 0.0
-                    and identity_metrics["mask_inside_target_region_ratio"] == 0.0):
+            if (
+                identity_metrics["anchor_in_frame_ratio"] >= 0.5
+                and identity_metrics["anchor_mask_coverage"] == 0.0
+                and identity_metrics["mask_inside_target_region_ratio"] == 0.0
+            ):
                 rejection_reasons.append("mask_misses_trusted_target")
 
     predicted_iou = sam_quality.get("predicted_iou")
@@ -411,8 +508,11 @@ def _mask_quality_metrics(
         "rejection_reasons": rejection_reasons,
         "partial_reasons": partial_reasons,
         "vote_mode": (
-            "query_anchor" if is_query else
-            "rendered_positive_only" if partial_reasons else "rendered_full"
+            "query_anchor"
+            if is_query
+            else "rendered_positive_only"
+            if partial_reasons
+            else "rendered_full"
         ),
         "predicted_iou": predicted_iou,
         "effective_iou": sam_quality.get("effective_iou"),
@@ -426,42 +526,6 @@ def _mask_quality_metrics(
         "area_scale_ratio": scale_ratio,
         "scale_model_applied": False,
         **identity_metrics,
-    }
-
-
-def _target_identity_metrics(observation: Observation, support_xyz: np.ndarray) -> dict[str, Any]:
-    """Check identity against trusted 3D support, independently of SAM's score.
-
-    Use a generous projected region instead of treating a partial query surface
-    as a complete silhouette. Occluded/cropped support cannot certify a mask.
-    """
-    camera = observation.camera_spec
-    xyz = np.asarray(support_xyz, dtype=np.float32)
-    if xyz.ndim != 2 or xyz.shape[1] != 3 or not len(xyz) or not np.isfinite(xyz).all():
-        raise ValueError("Trusted support must contain finite 3D points")
-    points = xyz @ camera.world_to_camera[:3, :3].T + camera.world_to_camera[:3, 3]
-    front = points[:, 2] > camera.znear
-    projected = points @ camera.intrinsics.T
-    uv = projected[:, :2] / np.maximum(points[:, 2:3], 1e-8)
-    inside = (front & (uv[:, 0] >= 0) & (uv[:, 0] < camera.width)
-              & (uv[:, 1] >= 0) & (uv[:, 1] < camera.height))
-    coverage = 0.0
-    region_ratio = 0.0
-    if inside.any():
-        # Repeated Gaussian centers must not multiply one pixel's influence.
-        pixels = np.unique(np.floor(uv[inside]).astype(np.int64), axis=0)
-        coverage = float((observation.mask[pixels[:, 1], pixels[:, 0]] > 0).mean())
-        lo, hi = np.quantile(uv[inside], [0.01, 0.99], axis=0)
-        margin = np.maximum((hi - lo) * 0.35, 4.0)
-        lo = np.maximum(np.floor(lo - margin), 0).astype(int)
-        hi = np.minimum(np.ceil(hi + margin) + 1, [camera.width, camera.height]).astype(int)
-        mask = observation.mask > 0
-        region_ratio = float(mask[lo[1]:hi[1], lo[0]:hi[0]].sum() / max(int(mask.sum()), 1))
-    return {
-        "target_identity_check_applied": True,
-        "anchor_in_frame_ratio": float(inside.mean()),
-        "anchor_mask_coverage": coverage,
-        "mask_inside_target_region_ratio": region_ratio,
     }
 
 
@@ -514,625 +578,396 @@ def _filter_observation_quality(
     return accepted, quality_records
 
 
-def _vote_gaussians(
-    xyz: torch.Tensor,
-    camera_observations: list[Observation],
-    threshold: float,
-) -> torch.Tensor:
-    votes = _project_gaussian_votes(xyz, camera_observations)
-    return _select_vote_indices(votes, threshold)
+def _dino_gate_cache_signature(config: ArbitraryViewConfig) -> dict[str, Any]:
+    """Bind baked DINO three-zone settings without requiring model weights during retuning."""
+    if not getattr(config, "use_dino_local_positive_gate", False):
+        return {"enabled": False}
+    from seg_utils.dino_gate import DINO_GATE_VERSION
 
-
-def _project_gaussian_votes(
-    xyz: torch.Tensor,
-    camera_observations: list[Observation],
-    gaussians: Any = None,
-    candidate_indices: Optional[torch.Tensor] = None,
-    evidence_collector: Optional[dict] = None,
-) -> torch.Tensor:
-    """Return one explicit {-1,0,1} vote column per Observation."""
-    if not camera_observations:
-        raise ValueError("Gaussian voting requires camera-bound observations")
-    if gaussians is not None and len(gaussians.get_xyz) != len(xyz):
-        raise ValueError("Rendered voting model does not match candidate rows")
-    if candidate_indices is not None:
-        candidate_indices = candidate_indices.to(device=xyz.device, dtype=torch.long)
-        if candidate_indices.ndim != 1 or (candidate_indices.numel() and (
-            int(candidate_indices.min()) < 0 or int(candidate_indices.max()) >= len(xyz)
-        )):
-            raise ValueError("Candidate indices are outside the rendering model")
-    candidate_xyz = xyz if candidate_indices is None else xyz[candidate_indices]
-    votes = []
-    for observation in camera_observations:
-        mode = getattr(observation, "vote_mode", "legacy_center")
-        if mode.startswith("rendered_"):
-            if gaussians is None:
-                raise ValueError("Rendered votes require the matching Gaussian model")
-            evidence = mask_render_evidence(gaussians, observation.camera_spec, observation.mask)
-            if candidate_indices is not None:
-                evidence = evidence[candidate_indices]
-            if evidence_collector is not None:
-                evidence_collector[observation.camera_id] = evidence.detach().cpu().numpy()
-            point_mask = _render_evidence_votes(
-                evidence, allow_negative=mode == "rendered_full"
+    return {
+        "enabled": True,
+        "version": DINO_GATE_VERSION,
+        "model_path": getattr(config, "dino_model_path", ""),
+        "threshold": float(getattr(config, "dino_local_positive_threshold", 0.5)),
+        "negative_exempt_threshold": float(
+            getattr(
+                config,
+                "dino_negative_exempt_threshold",
+                DEFAULT_NEG_EXEMPT_THRESHOLD,
             )
-            votes.append(point_mask)
-            continue
-        mask_tensor = torch.from_numpy(observation.mask).to(xyz.device)
-        point_mask, _ = mask_inverse(
-            candidate_xyz,
-            observation.render_camera,
-            mask_tensor,
-        )
-        votes.append(point_mask.to(torch.int8))
-    return torch.stack(votes, dim=1)
+        ),
+    }
 
 
-def _render_evidence_votes(evidence: torch.Tensor, *, allow_negative: bool) -> torch.Tensor:
-    """Only visible, predominantly inside/outside splats cast signed votes.
-
-    Mass is measured at the bounded evidence-render resolution. A quarter
-    alpha-pixel is the minimum usable signal. Mixed footprints stay unknown;
-    absence from a partial mask never becomes background evidence.
-    """
-    if evidence.ndim != 2 or evidence.shape[1] != 2:
-        raise ValueError("Rendered evidence must have shape [Gaussians, 2]")
-    if not torch.isfinite(evidence).all() or (evidence < 0).any():
-        raise ValueError("Rendered evidence must be finite and non-negative")
-    foreground, total = evidence.unbind(dim=1)
-    fraction = (foreground / total.clamp_min(1e-8)).clamp(0, 1)
-    visible = total >= 0.25
-    votes = torch.full((len(evidence),), -1, dtype=torch.int8, device=evidence.device)
-    votes[visible & (fraction >= 0.5)] = 1
-    if allow_negative:
-        votes[visible & (fraction <= 0.1)] = 0
-    return votes
-
-
-def _select_vote_indices(votes: torch.Tensor, threshold: float) -> torch.Tensor:
-    if votes.ndim != 2 or votes.shape[1] == 0:
-        raise ValueError("Gaussian votes must have shape [points, views]")
-    _, indices = ensemble([votes], threshold=threshold)
-    return indices
-
-
-def _camera_separation_matrix(
-    observations: list[Observation] | tuple[Observation, ...],
-    planning_target: np.ndarray,
-) -> np.ndarray:
-    """Return pairwise target-relative camera separation in degrees."""
-    target = np.asarray(planning_target, dtype=np.float64)
-    if target.shape != (3,) or not np.isfinite(target).all():
-        raise ValueError("planning_target must contain three finite coordinates")
-    directions = []
-    for observation in observations:
-        direction = (
-            np.asarray(observation.camera_spec.position, dtype=np.float64)
-            - target
-        )
-        norm = float(np.linalg.norm(direction))
-        if not np.isfinite(norm) or norm <= 1e-8:
-            raise ValueError(
-                f"Camera {observation.camera_id} is too close to the planning target"
-            )
-        directions.append(direction / norm)
-    unit_directions = np.stack(directions, axis=0)
-    cosine = np.clip(unit_directions @ unit_directions.T, -1.0, 1.0)
-    return np.degrees(np.arccos(cosine))
-
-
-def _full_scene_background_veto(
-    votes: torch.Tensor,
-    observations: list[Observation],
-    planning_target: np.ndarray,
-    query_camera_id: str,
-) -> torch.Tensor:
-    """Require visible background in two separated, non-Query directions.
-
-    Occlusion and partial masks supply unknown votes, never negative evidence.
-    Coincident endpoints of the two ring branches cannot corroborate each other.
-    Auxiliary foreground votes never create new candidates or positive votes.
-    """
-    if votes.ndim != 2 or votes.shape[1] != len(observations):
-        raise ValueError("Full-scene votes must match their camera-bound observations")
-    veto = torch.zeros(votes.shape[0], dtype=torch.bool, device=votes.device)
-    angles = _camera_separation_matrix(observations, planning_target)
-    for first, observation in enumerate(observations):
-        if observation.camera_id == query_camera_id:
-            continue
-        for second in range(first + 1, len(observations)):
-            if observations[second].camera_id == query_camera_id:
-                continue
-            if angles[first, second] + 1e-5 >= BACKGROUND_VETO_SEPARATION_DEGREES:
-                veto |= (votes[:, first] == 0) & (votes[:, second] == 0)
-    return veto
-
-
-def _uncorroborated_background_veto(
-    votes: torch.Tensor,
-    observations: list[Observation],
-    query_camera_id: str,
-) -> torch.Tensor:
-    """Reject visible background without any original-scene target positive.
-
-    An occluded candidate stays unknown. Query and partial-mask positives
-    protect candidates, while only non-Query full masks can supply negatives.
-    These original-scene votes must not be changed by the DINO classifier.
-    """
-    if votes.ndim != 2 or votes.shape[1] != len(observations):
-        raise ValueError("Full-scene votes must match their camera-bound observations")
-    columns = [
-        index for index, item in enumerate(observations)
-        if item.camera_id != query_camera_id and item.vote_mode == "rendered_full"
-    ]
-    if not columns:
-        return torch.zeros(len(votes), dtype=torch.bool, device=votes.device)
-    target_positive = (votes == 1).any(dim=1)
-    visible_background = (votes[:, columns] == 0).any(dim=1)
-    return ~target_positive & visible_background
-
-
-def _prepare_dino_positive_masks(
+def _prepare_dino_three_zone_masks(
     session: SegmentationSession,
     initial: dict[str, Any],
     observations: list[Observation],
     completion_dir: Path,
-) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
-    """Fit a fresh Query head and assess saved RGB; optionally borrow cached weights."""
+) -> tuple[
+    dict[str, ThreeZoneMask],
+    dict[str, np.ndarray],
+    dict[str, np.ndarray],
+    dict[str, Any],
+]:
+    """Fit a fresh Query DINO head and build ThreeZoneMask objects for all views."""
+    neg_exempt_thresh = float(
+        getattr(
+            session.config,
+            "dino_negative_exempt_threshold",
+            DEFAULT_NEG_EXEMPT_THRESHOLD,
+        )
+    )
     info: dict[str, Any] = {
         "enabled": session.config.use_dino_local_positive_gate,
-        "status": "disabled", "downgraded_positive_votes": 0,
+        "status": "disabled",
+        "negative_exempt_threshold": neg_exempt_thresh,
     }
+    masks_by_id: dict[str, ThreeZoneMask] = {}
+    gated_masks: dict[str, np.ndarray] = {}
+    exempt_masks: dict[str, np.ndarray] = {}
+
+    query_id = session.query.query_camera_id
+    for item in observations:
+        if item.camera_id == query_id:
+            masks_by_id[item.camera_id] = build_three_zone_mask(
+                item.mask, allows_negative=True
+            )
+
     if not session.config.use_dino_local_positive_gate:
-        return {}, info
+        for item in observations:
+            if item.camera_id == query_id:
+                continue
+            allows_neg = item.vote_mode != "rendered_positive_only"
+            masks_by_id[item.camera_id] = build_three_zone_mask(
+                item.mask, allows_negative=allows_neg
+            )
+        return masks_by_id, gated_masks, exempt_masks, info
+
     from seg_utils.dino_gate import DinoLocalPositiveGate
 
     directory = completion_dir / "dino_local_positive"
-    directory.mkdir()
+    directory.mkdir(exist_ok=True)
     mask_dir = directory / "masks"
-    mask_dir.mkdir()
+    mask_dir.mkdir(exist_ok=True)
+    exempt_dir = directory / "exempt_masks"
+    exempt_dir.mkdir(exist_ok=True)
+
     if session.dino_provider is None:
         gate = DinoLocalPositiveGate(session.config.dino_model_path, device="cuda")
     else:
-        gate = session.dino_provider.new_gate(session.config.dino_model_path, device="cuda")
-    query = initial["query_observation"]
+        gate = session.dino_provider.new_gate(
+            session.config.dino_model_path, device="cuda"
+        )
+
+    query_obs = initial["query_observation"]
     query_frame = session.output_dir / "query/frames/00000.jpg"
     rgb = cv2.imread(str(query_frame))
     if rgb is None:
         raise OSError(f"Cannot read DINO Query RGB: {query_frame}")
     training = gate.fit(
-        cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB), query.mask,
-        query.camera_spec, initial["support"],
+        cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB),
+        query_obs.mask,
+        query_obs.camera_spec,
+        initial["support"],
     )
     gate.save_patch_diagnostics(directory / "query_patches.npz", training=True)
     patch_dir = directory / "patches"
-    patch_dir.mkdir()
+    patch_dir.mkdir(exist_ok=True)
     info.update(
-        status=training["status"], reason=training.get("reason"),
+        status=training["status"],
+        reason=training.get("reason"),
         threshold=session.config.dino_local_positive_threshold,
-        query_training=training, masks="completion/dino_local_positive/masks",
+        negative_exempt_threshold=neg_exempt_thresh,
+        query_training=training,
+        masks="completion/dino_local_positive/masks",
+        exempt_masks="completion/dino_local_positive/exempt_masks",
         views=[],
     )
-    masks = {}
+
     if training["status"] == "ready":
         for item in observations:
-            if item.camera_id == session.query.query_camera_id:
+            if item.camera_id == query_id:
                 continue
             frame = completion_dir / "frames" / f"{item.sam_frame_idx:05d}.jpg"
             rgb = cv2.imread(str(frame))
             if rgb is None:
                 raise OSError(f"Cannot read DINO supplemental RGB: {frame}")
-            mask, metrics = gate.filter_mask(
-                cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB), item.mask,
-                item.camera_spec, session.config.dino_local_positive_threshold,
+            gated_u8, metrics = gate.filter_mask(
+                cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB),
+                item.mask,
+                item.camera_spec,
+                session.config.dino_local_positive_threshold,
+                negative_exempt_threshold=neg_exempt_thresh,
             )
             destination = mask_dir / f"{item.sam_frame_idx:05d}.png"
-            if not cv2.imwrite(str(destination), mask):
+            if not cv2.imwrite(str(destination), gated_u8):
                 raise OSError(f"Cannot save DINO foreground mask: {destination}")
-            masks[item.camera_id] = mask
+            gated_masks[item.camera_id] = gated_u8
+
+            exempt_u8 = (
+                gate.last_exempt_mask
+                if gate.last_exempt_mask is not None
+                else np.zeros_like(gated_u8)
+            )
+            exempt_dest = exempt_dir / f"{item.sam_frame_idx:05d}.png"
+            if not cv2.imwrite(str(exempt_dest), exempt_u8):
+                raise OSError(f"Cannot save DINO exempt mask: {exempt_dest}")
+            exempt_masks[item.camera_id] = exempt_u8
+
             gate.save_patch_diagnostics(patch_dir / f"{item.sam_frame_idx:05d}.npz")
-            info["views"].append(dict(
-                metrics, camera_id=item.camera_id, sam_frame_idx=item.sam_frame_idx,
-                downgraded_positive_votes=0,
-            ))
+            allows_neg = item.vote_mode != "rendered_positive_only"
+            masks_by_id[item.camera_id] = build_three_zone_mask(
+                item.mask,
+                gated_u8,
+                exempt_u8,
+                allows_negative=allows_neg,
+                dino_prob=gate.last_dino_prob,
+                neg_exempt_threshold=neg_exempt_thresh,
+            )
+            info["views"].append(
+                dict(
+                    metrics,
+                    camera_id=item.camera_id,
+                    sam_frame_idx=item.sam_frame_idx,
+                )
+            )
+    else:
+        for item in observations:
+            if item.camera_id == query_id:
+                continue
+            allows_neg = item.vote_mode != "rendered_positive_only"
+            masks_by_id[item.camera_id] = build_three_zone_mask(
+                item.mask, allows_negative=allows_neg
+            )
+
     if session.dino_provider is not None:
-        info['backbone_preparation'] = session.dino_provider.diagnostics()
+        info["backbone_preparation"] = session.dino_provider.diagnostics()
     del gate
     _release_cuda()
-    return masks, info
+    return masks_by_id, gated_masks, exempt_masks, info
 
 
-def _limit_dino_positive_votes(
-    votes: torch.Tensor,
-    observations: list[Observation],
+def _saved_three_zone_masks(
+    session: SegmentationSession,
+    observations: tuple[Observation, ...] | list[Observation],
+) -> tuple[
+    dict[str, ThreeZoneMask],
+    dict[str, np.ndarray],
+    dict[str, np.ndarray],
+]:
+    """Reconstruct ThreeZoneMask objects from saved completion files without loading DINO."""
+    masks_by_id: dict[str, ThreeZoneMask] = {}
+    gated_masks: dict[str, np.ndarray] = {}
+    exempt_masks: dict[str, np.ndarray] = {}
+    neg_exempt_thresh = float(
+        getattr(
+            session.config,
+            "dino_negative_exempt_threshold",
+            DEFAULT_NEG_EXEMPT_THRESHOLD,
+        )
+    )
+
+    directory = session.output_dir / "completion/dino_local_positive"
+    quality_path = directory / "quality.json"
+    dino_ready = False
+    records_by_cam: dict[str, dict[str, Any]] = {}
+    if session.config.use_dino_local_positive_gate and quality_path.is_file():
+        info = json.loads(quality_path.read_text(encoding="utf-8"))
+        dino_ready = info.get("status") == "ready"
+        records_by_cam = {
+            row["camera_id"]: row for row in info.get("views", []) if "camera_id" in row
+        }
+
+    for item in observations:
+        is_query = (
+            getattr(item.camera_spec, "source", None) == "query"
+            or item.camera_id == session.query.query_camera_id
+        )
+        if is_query:
+            masks_by_id[item.camera_id] = build_three_zone_mask(
+                item.mask, allows_negative=True
+            )
+            continue
+
+        allows_neg = item.vote_mode != "rendered_positive_only"
+        if not dino_ready:
+            masks_by_id[item.camera_id] = build_three_zone_mask(
+                item.mask, allows_negative=allows_neg
+            )
+            continue
+
+        record = records_by_cam.get(item.camera_id)
+        if record is None or record.get("sam_frame_idx") != item.sam_frame_idx:
+            raise ValueError(
+                "Saved DINO camera/frame mapping is incomplete; rerun segmentation"
+            )
+        gated_path = directory / "masks" / f"{item.sam_frame_idx:05d}.png"
+        gated = cv2.imread(str(gated_path), cv2.IMREAD_GRAYSCALE)
+        if gated is None or gated.shape != item.mask.shape:
+            raise ValueError(f"Missing or mismatched saved DINO mask: {gated_path}")
+        if np.any((gated > 0) & (item.mask == 0)):
+            raise ValueError(
+                f"Saved DINO mask expands the original SAM mask: {gated_path}"
+            )
+        gated_masks[item.camera_id] = gated
+
+        exempt_path = directory / "exempt_masks" / f"{item.sam_frame_idx:05d}.png"
+        patch_path = directory / "patches" / f"{item.sam_frame_idx:05d}.npz"
+        dino_prob = None
+        if patch_path.is_file():
+            with np.load(patch_path, allow_pickle=False) as pdata:
+                pdict = {k: pdata[k] for k in pdata.files}
+            dino_prob = upsample_patch_probability(
+                pdict, item.camera_spec.height, item.camera_spec.width
+            )
+
+        if exempt_path.is_file():
+            exempt = cv2.imread(str(exempt_path), cv2.IMREAD_GRAYSCALE)
+        elif dino_prob is not None:
+            exempt = (
+                ((item.mask == 0) & (dino_prob >= neg_exempt_thresh)).astype(np.uint8)
+                * 255
+            )
+        else:
+            exempt = np.zeros_like(gated)
+        exempt_masks[item.camera_id] = exempt
+
+        masks_by_id[item.camera_id] = build_three_zone_mask(
+            item.mask,
+            gated,
+            exempt,
+            allows_negative=allows_neg,
+            dino_prob=dino_prob,
+            neg_exempt_threshold=neg_exempt_thresh,
+        )
+    return masks_by_id, gated_masks, exempt_masks
+
+
+def _continuous_evidence(
+    session: SegmentationSession,
+    coarse_path: Path,
+    indices: np.ndarray,
+    observations: list[Observation] | tuple[Observation, ...],
     gaussians: GaussianModel,
     masks: dict[str, np.ndarray],
-    info: dict[str, Any],
-    evidence_collector: Optional[dict] = None,
-) -> dict[str, np.ndarray]:
-    """Downgrade only original positives using the same coarse rendering domain."""
-    removed_rows, removed_columns = [], []
-    metrics = {item["camera_id"]: item for item in info.get("views", [])}
-    for column, item in enumerate(observations):
-        if item.camera_spec.source == "query" or item.camera_id not in masks:
-            continue
-        evidence = mask_render_evidence(gaussians, item.camera_spec, masks[item.camera_id])
-        if evidence_collector is not None:
-            evidence_collector[item.camera_id] = evidence[:, 0].detach().cpu().numpy()
-        confirmed = _render_evidence_votes(evidence, allow_negative=False) == 1
-        removed = (votes[:, column] == 1) & ~confirmed
-        rows = torch.nonzero(removed, as_tuple=True)[0].cpu().numpy()
-        removed_rows.append(rows)
-        removed_columns.append(np.full(len(rows), column, dtype=np.int32))
-        count = int(removed.sum())
-        votes[removed, column] = -1
-        metrics[item.camera_id]["downgraded_positive_votes"] = count
-        info["downgraded_positive_votes"] += count
-    return dict(rows=np.concatenate(removed_rows) if removed_rows else np.empty(0, np.int64),
-                columns=np.concatenate(removed_columns) if removed_columns else np.empty(0, np.int32))
-
-
-def _dino_gate_cache_signature(config: ArbitraryViewConfig) -> dict[str, Any]:
-    """Bind baked local checks without requiring model weights during retuning."""
-    if not getattr(config, "use_dino_local_positive_gate", False):
-        return {"enabled": False}
-    from seg_utils.dino_gate import DINO_GATE_VERSION
-    return {
-        "enabled": True, "version": DINO_GATE_VERSION,
-        "model_path": getattr(config, "dino_model_path", ""),
-        "threshold": float(getattr(config, "dino_local_positive_threshold", 0.2)),
-    }
-
-
-def _grow_candidates_from_core(
-    xyz: np.ndarray,
-    candidate_mask: np.ndarray,
-    core_mask: np.ndarray,
-    connection_radius: float,
+    *,
+    masks_by_id: dict[str, ThreeZoneMask] | None = None,
+    exempt_masks: dict[str, np.ndarray] | None = None,
+    require_full_query: bool = True,
+    source_model: BorrowedGaussianModel | None = None,
 ) -> np.ndarray:
-    """Keep candidate centers reachable from a strong core in a radius graph."""
-    points = np.asarray(xyz, dtype=np.float32)
-    candidates = np.asarray(candidate_mask, dtype=bool)
-    core = np.asarray(core_mask, dtype=bool)
-    if points.ndim != 2 or points.shape[1] != 3:
-        raise ValueError("Gaussian xyz must have shape [points, 3]")
-    if candidates.shape != (len(points),) or core.shape != (len(points),):
-        raise ValueError("Candidate and core masks must match Gaussian xyz")
-    if not np.isfinite(points).all():
-        raise ValueError("Gaussian xyz contains non-finite coordinates")
-    if not np.isfinite(connection_radius) or connection_radius <= 0.0:
-        raise ValueError("connection_radius must be positive and finite")
-    if np.any(core & ~candidates):
-        raise ValueError("Strong core must be a subset of voting candidates")
-
-    candidate_indices = np.flatnonzero(candidates)
-    local_points = points[candidate_indices]
-    local_core = core[candidate_indices]
-    if not local_core.any():
-        return np.zeros(len(points), dtype=bool)
-    if local_core.all():
-        return candidates.copy()
-
-    origin = local_points.min(axis=0)
-    cells = np.floor(
-        (local_points - origin) / float(connection_radius)
-    ).astype(np.int64)
-    mutable_buckets: dict[tuple[int, int, int], list[int]] = {}
-    for local_index, cell in enumerate(cells):
-        key = (int(cell[0]), int(cell[1]), int(cell[2]))
-        mutable_buckets.setdefault(key, []).append(local_index)
-    buckets = {
-        key: np.asarray(indices, dtype=np.int64)
-        for key, indices in mutable_buckets.items()
-    }
-
-    reached = local_core.copy()
-    frontier = deque(int(index) for index in np.flatnonzero(local_core))
-    radius_squared = float(connection_radius) ** 2
-    while frontier:
-        current = frontier.popleft()
-        cell = cells[current]
-        for offset in _NEIGHBOR_CELL_OFFSETS:
-            key = (
-                int(cell[0]) + offset[0],
-                int(cell[1]) + offset[1],
-                int(cell[2]) + offset[2],
+    """Compute or load three-zone continuous contribution evidence [pool, views, 3]."""
+    indices = np.asarray(indices, dtype=np.int64)
+    source = _original_ply_path(session.ctx)
+    binding = continuous_voting.completion_binding(
+        source,
+        coarse_path,
+        indices,
+        observations,
+        masks,
+        _dino_gate_cache_signature(session.config),
+        exempt_masks=exempt_masks,
+    )
+    path = session.output_dir / continuous_voting.EVIDENCE_FILENAME
+    cached = continuous_voting.load_cache(path, binding)
+    queries = [
+        i
+        for i, item in enumerate(observations)
+        if item.camera_spec.source == "query"
+        or item.camera_id == session.query.query_camera_id
+    ]
+    if len(queries) != 1:
+        raise ValueError("Continuous voting requires exactly one full-scene Query")
+    query_column = queries[0]
+    query = observations[query_column]
+    full_query = False
+    if cached is not None:
+        evidence = cached["evidence"]
+        full_query = bool(cached["full_query"].item())
+        if evidence.shape != (len(indices), len(observations), 3):
+            raise ValueError(
+                "Continuous cache shape does not match coarse rows and views"
             )
-            nearby = buckets.get(key)
-            if nearby is None:
+        if full_query or not require_full_query:
+            return evidence
+    else:
+        evidence = np.zeros((len(indices), len(observations), 3), dtype=np.float32)
+        for column, item in enumerate(observations):
+            if column == query_column:
                 continue
-            unseen = nearby[~reached[nearby]]
-            if unseen.size == 0:
-                continue
-            delta = local_points[unseen] - local_points[current]
-            connected = unseen[
-                np.einsum("ij,ij->i", delta, delta) <= radius_squared
-            ]
-            if connected.size:
-                reached[connected] = True
-                frontier.extend(int(index) for index in connected)
-
-    retained = np.zeros(len(points), dtype=bool)
-    retained[candidate_indices[reached]] = True
-    return retained
-
-
-def _select_connected_vote_indices(
-    votes: torch.Tensor,
-    xyz: torch.Tensor,
-    scales: torch.Tensor,
-    observations: list[Observation] | tuple[Observation, ...],
-    planning_target: np.ndarray,
-    config: ArbitraryViewConfig,
-    trusted_support: ObjectSupport | None = None,
-    voting_indices: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Select loose vote candidates connected to angularly strong evidence."""
-    if votes.ndim != 2 or votes.shape[1] == 0:
-        raise ValueError("Gaussian votes must have shape [points, views]")
-    if votes.shape[1] != len(observations):
-        raise ValueError("Vote columns do not match retained Observations")
-    if xyz.ndim != 2 or xyz.shape != (votes.shape[0], 3):
-        raise ValueError("Gaussian xyz does not match the vote matrix")
-    if scales.ndim != 2 or scales.shape != (votes.shape[0], 3):
-        raise ValueError("Gaussian scales do not match the vote matrix")
-    if len(observations) < config.core_min_positive_views:
-        raise ValueError(
-            "Strong-evidence filtering needs at least "
-            f"{config.core_min_positive_views} accepted masks, but only "
-            f"{len(observations)} are available. Lower the SAM quality "
-            "threshold or provide a query that yields more valid views."
-        )
-
-    loose_indices = voting_indices
-    if loose_indices is None:
-        loose_indices = _select_vote_indices(votes, config.voting_threshold)
-    if loose_indices.numel() == 0:
-        raise ValueError("Multi-view voting selected no Gaussian candidates")
-    loose = torch.zeros(votes.shape[0], dtype=torch.bool, device=votes.device)
-    loose[loose_indices.to(votes.device)] = True
-    positive = votes == 1
-    positive_count = positive.sum(dim=1)
-
-    separations = _camera_separation_matrix(observations, planning_target)
-    angular_requirement_applied = config.core_min_positive_views >= 2
-    angular_support = (
-        torch.zeros_like(loose)
-        if angular_requirement_applied
-        else positive_count >= 1
-    )
-    qualifying_pairs = 0
-    for first in range(len(observations)):
-        for second in range(first + 1, len(observations)):
-            if (
-                separations[first, second] + 1e-6
-                < config.core_min_view_separation_degrees
-            ):
-                continue
-            qualifying_pairs += 1
-            angular_support |= positive[:, first] & positive[:, second]
-    if angular_requirement_applied and qualifying_pairs == 0:
-        maximum_separation = float(separations.max(initial=0.0))
-        raise ValueError(
-            "No accepted camera pair reaches the configured core view "
-            f"separation ({config.core_min_view_separation_degrees:.1f} deg; "
-            f"available maximum {maximum_separation:.1f} deg)."
-        )
-
-    core = (
-        loose
-        & (positive_count >= config.core_min_positive_views)
-        & angular_support
-    )
-    unanchored_core_count = 0
-    if trusted_support is not None:
-        center = torch.as_tensor(trusted_support.center, device=xyz.device, dtype=xyz.dtype)
-        # Visibility alone cannot establish object identity: detached background
-        # can receive several high-confidence rendered votes. Start cores near
-        # the query support; remote candidates must connect to those cores.
-        anchored = torch.linalg.norm(xyz - center, dim=1) <= (
-            trusted_support.radius * 2.0 + scales.amax(dim=1) * 3.0
-        )
-        unanchored_core_count = int((core & ~anchored).sum())
-        core &= anchored
-    core_count = int(core.sum().item())
-    if core_count == 0:
-        maximum_positive = int(positive_count.max().item())
-        requirement = f"is {config.core_min_positive_views}"
-        if angular_requirement_applied:
-            requirement += (
-                " with "
-                f"{config.core_min_view_separation_degrees:.1f} deg separation"
-            )
-        raise ValueError(
-            "No strong-evidence Gaussian core was found. The best candidate "
-            f"has {maximum_positive} positive views; the configured minimum "
-            f"{requirement}."
-        )
-
-    scale_values = scales.detach().amax(dim=1).to(device="cpu").numpy()
-    core_numpy = core.detach().to(device="cpu").numpy()
-    if not np.isfinite(scale_values).all() or np.any(scale_values <= 0.0):
-        raise ValueError("Activated Gaussian scales must be positive and finite")
-    scale_reference = float(
-        np.percentile(
-            scale_values[core_numpy],
-            CONNECTIVITY_SCALE_PERCENTILE,
-        )
-    )
-    connection_radius = (
-        scale_reference * config.connectivity_scale_multiplier
-    )
-    xyz_numpy = xyz.detach().to(device="cpu", dtype=torch.float32).numpy()
-    extent = np.ptp(xyz_numpy[core_numpy], axis=0)
-    numeric_floor = max(float(np.linalg.norm(extent)) * 1e-7, 1e-8)
-    connection_radius = max(connection_radius, numeric_floor)
-
-    loose_numpy = loose.detach().to(device="cpu").numpy()
-    retained = _grow_candidates_from_core(
-        xyz_numpy,
-        loose_numpy,
-        core_numpy,
-        connection_radius,
-    )
-    retained_indices = torch.from_numpy(
-        np.flatnonzero(retained).astype(np.int64, copy=False)
-    )
-    loose_count = int(loose_numpy.sum())
-    retained_count = int(retained.sum())
-    diagnostics = {
-        "strategy": "strong_evidence_core_connected_growth",
-        "accepted_views": len(observations),
-        "voting_candidates": loose_count,
-        "strong_core_gaussians": core_count,
-        "query_support_anchor_applied": trusted_support is not None,
-        "unanchored_core_gaussians": unanchored_core_count,
-        "positive_only_views": sum(getattr(o, "vote_mode", "") == "rendered_positive_only" for o in observations),
-        "single_view_evidence": len(observations) == 1,
-        "connected_growth_gaussians": retained_count - core_count,
-        "retained_gaussians": retained_count,
-        "disconnected_gaussians_removed": loose_count - retained_count,
-        "core_min_positive_views": config.core_min_positive_views,
-        "core_min_view_separation_degrees": (
-            config.core_min_view_separation_degrees
-        ),
-        "angular_requirement_applied": angular_requirement_applied,
-        "qualifying_camera_pairs": qualifying_pairs,
-        "maximum_camera_separation_degrees": float(
-            separations.max(initial=0.0)
-        ),
-        "connectivity_scale_percentile": CONNECTIVITY_SCALE_PERCENTILE,
-        "connectivity_scale_reference": scale_reference,
-        "connectivity_scale_multiplier": config.connectivity_scale_multiplier,
-        "connection_radius": connection_radius,
-    }
-    return retained_indices, diagnostics
-
-
-def _save_vote_cache(
-    path: Path,
-    votes: torch.Tensor,
-    source_global_indices: torch.Tensor,
-    observations: list[Observation],
-    render_domain: str = "coarse",
-    evidence_profile: str = COARSE_EVIDENCE_PROFILE,
-    dino_gate_signature: Optional[dict[str, Any]] = None,
-    use_rendered_query_votes: Optional[bool] = None,
-) -> None:
-    """Persist compact votes so threshold tuning never reruns SAM/projection."""
-    vote_array = votes.detach().to(device="cpu", dtype=torch.int8).numpy()
-    global_indices = (
-        source_global_indices.detach().to(device="cpu", dtype=torch.int64).numpy()
-    )
-    if vote_array.shape[0] != global_indices.shape[0]:
-        raise ValueError("Vote rows do not match coarse-to-original indices")
-    if use_rendered_query_votes is None:
-        use_rendered_query_votes = evidence_profile == BUILDING_EVIDENCE_PROFILE
-    np.savez(
-        path,
-        version=np.asarray(VOTE_CACHE_VERSION, dtype=np.int64),
-        votes=vote_array,
-        source_global_indices=global_indices,
-        camera_ids=np.asarray(
-            [item.camera_id for item in observations],
-            dtype=np.str_,
-        ),
-        evidence_modes=np.asarray([getattr(item, "vote_mode", "legacy_center") for item in observations]),
-        render_domain=np.asarray(render_domain),
-        evidence_profile=np.asarray(evidence_profile),
-        use_rendered_query_votes=np.asarray(use_rendered_query_votes),
-        dino_gate_signature=np.asarray(json.dumps(
-            dino_gate_signature or {"enabled": False}, sort_keys=True,
-        )),
-    )
-
-
-def _load_vote_cache(
-    state: ArbitraryPostprocessState,
-) -> tuple[np.ndarray, np.ndarray]:
-    if state.votes_path is None:
-        raise ValueError(
-            "Voting threshold updates require multi-view completion evidence"
-        )
-    try:
-        with np.load(state.votes_path, allow_pickle=False) as data:
-            required = {
-                "version",
-                "votes",
-                "source_global_indices",
-                "camera_ids",
-            }
-            missing = required - set(data.files)
-            if missing:
+            if item.vote_mode not in {"rendered_full", "rendered_positive_only"}:
                 raise ValueError(
-                    f"Vote cache is missing fields: {sorted(missing)}"
+                    "Continuous voting requires saved rendered completion modes"
                 )
-            version = int(np.asarray(data["version"]).item())
-            votes = np.asarray(data["votes"]).copy()
-            source_global_indices = np.asarray(
-                data["source_global_indices"]
-            ).copy()
-            raw_camera_ids = np.asarray(data["camera_ids"])
-            if raw_camera_ids.ndim != 1:
-                raise ValueError("Vote cache camera_ids must be one-dimensional")
-            camera_ids = [str(item) for item in raw_camera_ids.tolist()]
-            modes = np.asarray(data["evidence_modes"]).tolist() if "evidence_modes" in data else None
-            render_domain = str(data["render_domain"].item()) if "render_domain" in data else "coarse"
-            evidence_profile = str(data["evidence_profile"].item()) if "evidence_profile" in data else COARSE_EVIDENCE_PROFILE
-            rendered_query = (
-                bool(data["use_rendered_query_votes"].item())
-                if "use_rendered_query_votes" in data else evidence_profile == BUILDING_EVIDENCE_PROFILE
+            tz = (
+                masks_by_id[item.camera_id]
+                if masks_by_id is not None and item.camera_id in masks_by_id
+                else build_three_zone_mask(
+                    item.mask,
+                    masks.get(item.camera_id),
+                    (exempt_masks or {}).get(item.camera_id),
+                    allows_negative=(item.vote_mode != "rendered_positive_only"),
+                )
             )
-            if version == VOTE_CACHE_VERSION and "use_rendered_query_votes" not in data:
-                raise ValueError("Vote cache is missing its Query vote mode; rerun segmentation")
-            if version == VOTE_CACHE_VERSION and "dino_gate_signature" not in data:
-                raise ValueError("Vote cache is missing its DINO signature; rerun segmentation")
-            dino_signature = (
-                json.loads(str(data["dino_gate_signature"].item()))
-                if "dino_gate_signature" in data else {"enabled": False}
+            cam_s = scale_camera_spec(item.camera_spec, EVIDENCE_MAX_DIMENSION)
+            tz_s = tz.resize(cam_s.width, cam_s.height)
+            weights = np.stack(
+                [
+                    tz_s.allowed_foreground.astype(np.float32),
+                    np.ones((cam_s.height, cam_s.width), dtype=np.float32),
+                    tz_s.positive.astype(np.float32),
+                ],
+                axis=-1,
             )
-    except (OSError, TypeError, ValueError) as error:
-        raise ValueError(f"Invalid arbitrary-view vote cache: {error}") from error
+            contrib = _render_pixel_contributions(gaussians, cam_s, weights)
+            evidence[:, column, :] = contrib.detach().cpu().numpy()
 
-    if version not in {1, 2, 3, 4, VOTE_CACHE_VERSION}:
-        raise ValueError(f"Unsupported vote cache version: {version}")
-    if render_domain != "coarse":
-        raise ValueError("Vote cache rendering domain must be coarse; rerun segmentation to replace full-scene evidence")
-    expected_profile = (
-        BUILDING_EVIDENCE_PROFILE
-        if state.session.config.use_full_scene_background_veto
-        else COARSE_EVIDENCE_PROFILE
+    query_path = session.output_dir / "query" / continuous_voting.QUERY_EVIDENCE_FILENAME
+    query_binding = continuous_voting.query_binding(source, indices, query)
+    query_cache = continuous_voting.load_cache(query_path, query_binding)
+    if query_cache is None and require_full_query:
+        with _source_model_scope(session.ctx, source_model) as full:
+            rows = torch.from_numpy(indices).to(full.model.get_xyz.device)
+            if rows.numel() and int(rows.max()) >= len(full.model.get_xyz):
+                raise ValueError("Coarse source rows are outside the original scene")
+            if not torch.allclose(full.model.get_xyz[rows], gaussians.get_xyz):
+                raise ValueError(
+                    "Coarse geometry no longer matches the original source rows"
+                )
+            values = (
+                mask_render_evidence(full.model, query.camera_spec, query.mask)[rows]
+                .detach()
+                .cpu()
+                .numpy()
+            )
+        continuous_voting.save_cache(query_path, query_binding, evidence=values)
+        query_cache = {"evidence": values}
+    if query_cache is not None:
+        values = query_cache["evidence"]
+        if values.shape != (len(indices), 2):
+            raise ValueError("Full-scene Query evidence does not match coarse rows")
+        evidence[:, query_column, :2] = values
+        evidence[:, query_column, 2] = values[:, 0]
+        full_query = True
+    continuous_voting.save_cache(
+        path, binding, evidence=evidence, full_query=full_query
     )
-    if evidence_profile != expected_profile or (
-        expected_profile == BUILDING_EVIDENCE_PROFILE and version < 4
-    ):
-        raise ValueError("Vote cache evidence profile has changed; rerun segmentation")
-    if rendered_query != state.session.config.use_rendered_query_votes:
-        raise ValueError("Vote cache Query vote mode has changed; rerun segmentation")
-    if dino_signature != _dino_gate_cache_signature(state.session.config):
-        raise ValueError("Vote cache DINO settings have changed; rerun segmentation")
-    expected_modes = [getattr(item, "vote_mode", "legacy_center") for item in state.observations]
-    if version == 1:
-        if any(mode != "legacy_center" for mode in expected_modes):
-            raise ValueError("Legacy center votes cannot be used as rendered evidence; rerun segmentation")
-    elif modes != expected_modes:
-        raise ValueError("Vote cache evidence modes do not match retained Observations")
-    if votes.ndim != 2 or votes.shape[1] == 0:
-        raise ValueError("Vote cache votes must have shape [points, views]")
-    if not np.issubdtype(votes.dtype, np.integer):
-        raise ValueError("Vote cache values must be integers")
-    if votes.size and (int(votes.min()) < -1 or int(votes.max()) > 1):
-        raise ValueError("Vote cache values must be in {-1, 0, 1}")
-    if source_global_indices.ndim != 1:
-        raise ValueError("Vote cache source_global_indices must be one-dimensional")
-    if votes.shape[0] != source_global_indices.shape[0]:
-        raise ValueError("Vote cache row and source-index counts do not match")
-    expected_camera_ids = [item.camera_id for item in state.observations]
-    if camera_ids != expected_camera_ids or votes.shape[1] != len(camera_ids):
-        raise ValueError("Vote cache camera IDs do not match retained Observations")
-    return votes.astype(np.int8, copy=False), source_global_indices.astype(
-        np.int64,
-        copy=False,
+    return evidence
+
+
+def _continuous_selection(
+    evidence: np.ndarray,
+    observations: list[Observation] | tuple[Observation, ...],
+    threshold: float,
+) -> continuous_voting.ContinuousSelection:
+    negative_views = [
+        item.vote_mode != "rendered_positive_only" for item in observations
+    ]
+    return continuous_voting.aggregate(
+        evidence,
+        negative_views,
+        threshold=threshold,
     )
 
 
@@ -1141,23 +976,31 @@ def run_query_segmentation(
     *,
     query_rgb: np.ndarray | None = None,
     retain_evidence: bool = False,
-    prepared_mask=None,
+    prepared_mask: Any = None,
     source_model: BorrowedGaussianModel | None = None,
 ) -> dict[str, Any]:
     """Run SAM and Gaussian lifting on the frozen query view."""
     session.query.validate()
     session.config.validate()
-    query_camera_spec = session.cameras.get(
-        session.query.query_camera_id
-    )
+    query_camera_spec = session.cameras.get(session.query.query_camera_id)
     if prepared_mask is not None:
-        prepared_mask.require_match(query_camera_spec, session.query, query_rgb, session.config.api_url)
+        prepared_mask.require_match(
+            query_camera_spec, session.query, query_rgb, session.config.api_url
+        )
 
     with _source_model_scope(session.ctx, source_model) as source:
-        return _run_query_with_model(session, source.model, query_rgb, retain_evidence, prepared_mask)
+        return _run_query_with_model(
+            session, source.model, query_rgb, retain_evidence, prepared_mask
+        )
 
 
-def _run_query_with_model(session, gaussians, query_rgb, retain_evidence, prepared_mask):
+def _run_query_with_model(
+    session: SegmentationSession,
+    gaussians: GaussianModel,
+    query_rgb: np.ndarray | None,
+    retain_evidence: bool,
+    prepared_mask: Any,
+) -> dict[str, Any]:
     """Compute Query evidence without taking ownership of model parameters."""
     query_camera_spec = session.cameras.get(session.query.query_camera_id)
     query_dir = _create_stage_directory(session.output_dir, "query")
@@ -1167,30 +1010,31 @@ def _run_query_with_model(session, gaussians, query_rgb, retain_evidence, prepar
     query_camera = query_camera_spec.to_render_camera()
     if query_rgb is None:
         query_rgb, query_alphas, query_render_meta = render_gsplat_camera(
-            gaussians, query_camera, query_camera_spec.width, query_camera_spec.height,
-            znear=query_camera_spec.znear, zfar=query_camera_spec.zfar,
+            gaussians,
+            query_camera,
+            query_camera_spec.width,
+            query_camera_spec.height,
+            znear=query_camera_spec.znear,
+            zfar=query_camera_spec.zfar,
             backgrounds=session.ctx.background,
         )
         del query_alphas, query_render_meta
     if prepared_mask is None:
         _save_rgb(frame_dir / "00000.jpg", query_rgb)
     mapping_path = query_dir / "frame_mapping.json"
-    _write_observation_mapping(
-        mapping_path,
-        "query",
-        [query_camera_spec],
-    )
+    _write_observation_mapping(mapping_path, "query", [query_camera_spec])
 
     if prepared_mask is None:
-        mask_folder, quality = _call_sam(frame_dir, session.query, session.config.api_url)
-        (query_dir / 'sam_quality.json').write_text(json.dumps(quality, indent=2))
+        mask_folder, quality = _call_sam(
+            frame_dir, session.query, session.config.api_url
+        )
+        (query_dir / "sam_quality.json").write_text(
+            json.dumps(quality, indent=2), encoding="utf-8"
+        )
     else:
         mask_folder = prepared_mask.save(query_dir)
     _write_observation_mapping(
-        mapping_path,
-        "query",
-        [query_camera_spec],
-        mask_folder,
+        mapping_path, "query", [query_camera_spec], mask_folder
     )
     query_observations, _ = _collect_observations(
         mapping_path=mapping_path,
@@ -1201,49 +1045,57 @@ def _run_query_with_model(session, gaussians, query_rgb, retain_evidence, prepar
     )
     if len(query_observations) != 1:
         del query_camera
-        torch.cuda.empty_cache()
+        _release_cuda()
         raise ValueError("The query view produced an empty SAM mask")
     query_observation = query_observations[0]
 
-    projection = project_query_centers(gaussians.get_xyz, query_camera, query_observation.mask)
+    projection = project_query_centers(
+        gaussians.get_xyz, query_camera, query_observation.mask
+    )
     coarse_indices = projection.indices.detach().cpu()
     if coarse_indices.numel() == 0:
         del query_camera
-        torch.cuda.empty_cache()
+        _release_cuda()
         raise ValueError("The query mask selected no Gaussians")
 
     coarse_path = session.output_dir / COARSE_FILENAME
     save_gs(gaussians, coarse_indices, str(coarse_path))
     coarse_xyz = (
-        gaussians.get_xyz[
-            coarse_indices.to(gaussians.get_xyz.device)
-        ]
+        gaussians.get_xyz[coarse_indices.to(gaussians.get_xyz.device)]
         .detach()
         .cpu()
         .numpy()
     )
-    query_votes = None
-    if session.config.use_rendered_query_votes or session.config.voting_method == "continuous":
-        # Keep lifting unchanged. Only the subsequent Query vote uses actual
-        # full-scene visibility, including occlusion by points outside the pool.
-        evidence = mask_render_evidence(gaussians, query_camera_spec, query_observation.mask)
-        query_votes = _render_evidence_votes(
-            evidence[coarse_indices.to(evidence.device)], allow_negative=True
-        ).cpu()
-        query_binding = continuous_voting.query_binding(
-            _original_ply_path(session.ctx), coarse_indices.numpy(), query_observation)
-        continuous_voting.save_cache(query_dir / continuous_voting.QUERY_EVIDENCE_FILENAME,
-                                     query_binding, evidence=evidence[coarse_indices.to(evidence.device)].cpu().numpy())
-        del evidence
+
+    evidence = mask_render_evidence(
+        gaussians, query_camera_spec, query_observation.mask
+    )
+    query_binding = continuous_voting.query_binding(
+        _original_ply_path(session.ctx), coarse_indices.numpy(), query_observation
+    )
+    continuous_voting.save_cache(
+        query_dir / continuous_voting.QUERY_EVIDENCE_FILENAME,
+        query_binding,
+        evidence=evidence[coarse_indices.to(evidence.device)].cpu().numpy(),
+    )
+    del evidence
+
     contributions = query_render_contributions(
-        gaussians, query_camera_spec, query_observation.mask, session.query.fg_points
+        gaussians,
+        query_camera_spec,
+        query_observation.mask,
+        session.query.fg_points,
     )
     support_evidence = QuerySupportEvidence.from_scene(
-        projection, gaussians.get_xyz, gaussians.get_opacity, contributions,
+        projection,
+        gaussians.get_xyz,
+        gaussians.get_opacity,
+        contributions,
     )
     del projection, contributions
     ray_profile, support, support_xyz = support_evidence.estimate(
-        query_camera_spec, query_observation.mask,
+        query_camera_spec,
+        query_observation.mask,
         maximum_hypotheses=session.config.depth_hypotheses,
         depth_mask_weight=session.config.depth_mask_weight,
         radius_percentile=session.config.support_radius_percentile,
@@ -1259,16 +1111,14 @@ def _run_query_with_model(session, gaussians, query_rgb, retain_evidence, prepar
         json.dumps(ray_profile.to_dict(), indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
-    # 保存实际参与质量检查的支持点，分析页无需重新计算支持估计。
     np.savez_compressed(query_dir / "support_points.npz", xyz=support_xyz)
 
     del query_camera
-    torch.cuda.empty_cache()
+    _release_cuda()
     return {
         "coarse_path": coarse_path,
         "coarse_indices": coarse_indices,
         "coarse_xyz": coarse_xyz,
-        "query_votes": query_votes,
         "mask_folder": mask_folder,
         "query_rgb": query_rgb,
         "query_observation": query_observation,
@@ -1286,18 +1136,14 @@ def _render_completion_frames(
     camera_specs: list[CameraSpec],
     frame_dir: Path,
 ) -> tuple[list[CameraSpec], dict[str, Any]]:
-    # Preserve the fixed ring sequence independently of its rendering domain.
     keep_empty_frames = session.config.completion_strategy == "full_ring"
-    kept_specs = []
-    kept_cameras = {}
+    kept_specs: list[CameraSpec] = []
+    kept_cameras: dict[str, Any] = {}
     for camera_spec in camera_specs:
         camera = camera_spec.to_render_camera()
         is_query = camera_spec.camera_id == session.query.query_camera_id
-        if is_query:
-            if kept_specs:
-                raise ValueError("Completion must begin with the frozen query frame")
-            # Keep every video frame in the same selected rendering domain.
-            # The accepted full-scene query MASK is restored after propagation.
+        if is_query and kept_specs:
+            raise ValueError("Completion must begin with the frozen query frame")
         image, alphas, render_meta = render_gsplat_camera(
             gaussians,
             camera,
@@ -1309,7 +1155,11 @@ def _render_completion_frames(
         )
         del alphas, render_meta
         content_ratio = float(np.any(image < 250, axis=2).mean())
-        if not keep_empty_frames and not is_query and content_ratio < session.config.empty_frame_threshold:
+        if (
+            not keep_empty_frames
+            and not is_query
+            and content_ratio < session.config.empty_frame_threshold
+        ):
             del camera
             continue
         frame_index = len(kept_specs)
@@ -1325,24 +1175,37 @@ def _render_completion_frames(
 
 
 def _run_full_ring_completion(
-    session: SegmentationSession, initial: dict[str, Any], virtual_specs: list[CameraSpec],
+    session: SegmentationSession,
+    initial: dict[str, Any],
+    virtual_specs: list[CameraSpec],
     completion_dir: Path,
     gaussians: GaussianModel,
-) -> tuple[list[CameraSpec], dict[str, Any], list[Observation], list[int], dict[int, dict]]:
-    """Propagate each half ring from Query, then merge camera-bound evidence.
-
-    Each branch retains its original SAM manifest. The canonical completion
-    directory has lossless masks and contiguous indices, with exactly one Query.
-    """
+) -> tuple[
+    list[CameraSpec],
+    dict[str, Any],
+    list[Observation],
+    list[int],
+    dict[int, dict[str, Any]],
+]:
+    """Propagate each half ring from Query, then merge camera-bound evidence."""
     query_spec = session.cameras.get(session.query.query_camera_id)
     frame_dir = completion_dir / "frames"
     frame_dir.mkdir()
-    mask_folder = completion_dir / session.query.object_name / f"{session.query.object_name}_mask"
+    mask_folder = (
+        completion_dir
+        / session.query.object_name
+        / f"{session.query.object_name}_mask"
+    )
     mask_folder.mkdir(parents=True)
     segframes = mask_folder.parent / f"{session.query.object_name}_segframe"
     segframes.mkdir()
-    merged_specs, merged_cameras, quality = [], {}, {}
-    for name, branch_specs in (("left", virtual_specs[:12]), ("right", virtual_specs[12:])):
+    merged_specs: list[CameraSpec] = []
+    merged_cameras: dict[str, Any] = {}
+    quality: dict[int, dict[str, Any]] = {}
+    for name, branch_specs in (
+        ("left", virtual_specs[:12]),
+        ("right", virtual_specs[12:]),
+    ):
         branch = _create_stage_directory(completion_dir, name)
         frames = branch / "frames"
         frames.mkdir()
@@ -1351,38 +1214,58 @@ def _run_full_ring_completion(
         )
         mapping = branch / "frame_mapping.json"
         _write_observation_mapping(mapping, f"completion_{name}", specs)
-        # Return unused rasterization buffers to other GPU processes while
-        # keeping the borrowed model resident across SAM and the next branch.
         _release_cuda()
-        masks, branch_quality = _call_sam(frames, session.query, session.config.api_url)
+        masks, branch_quality = _call_sam(
+            frames, session.query, session.config.api_url
+        )
         _freeze_query_anchor(masks, initial, session.query.object_name)
         _write_observation_mapping(mapping, f"completion_{name}", specs, masks)
         branch_obs, _ = _collect_observations(
-            mapping, masks, session.cameras, cameras, session.config.empty_mask_threshold
+            mapping,
+            masks,
+            session.cameras,
+            cameras,
+            session.config.empty_mask_threshold,
         )
         by_id = {o.camera_id: o for o in branch_obs}
-        (branch / "sam_quality.json").write_text(json.dumps(branch_quality, indent=2), encoding="utf-8")
+        (branch / "sam_quality.json").write_text(
+            json.dumps(branch_quality, indent=2), encoding="utf-8"
+        )
         for local_idx, spec in enumerate(specs):
             if spec.camera_id in merged_cameras:
                 if spec.camera_id != query_spec.camera_id:
-                    raise ValueError("Full-ring branches contain a duplicate virtual camera")
+                    raise ValueError(
+                        "Full-ring branches contain a duplicate virtual camera"
+                    )
                 continue
             index = len(merged_specs)
             merged_specs.append(spec)
             merged_cameras[spec.camera_id] = cameras[spec.camera_id]
-            shutil.copy2(frames / f"{local_idx:05d}.jpg", frame_dir / f"{index:05d}.jpg")
+            shutil.copy2(
+                frames / f"{local_idx:05d}.jpg", frame_dir / f"{index:05d}.jpg"
+            )
             quality[index] = branch_quality.get(local_idx, {})
             observation = by_id.get(spec.camera_id)
             if observation is not None:
                 mask = (observation.mask > 0).astype(np.uint8)
                 if not cv2.imwrite(str(mask_folder / f"{index:05d}.png"), mask * 255):
                     raise OSError("Could not save merged full-ring mask")
-                rgb = cv2.cvtColor(cv2.imread(str(frame_dir / f"{index:05d}.jpg")), cv2.COLOR_BGR2RGB)
-                _save_rgb(segframes / f"{index:05d}.jpg", np.where(mask[..., None], rgb, 255).astype(np.uint8))
+                rgb = cv2.cvtColor(
+                    cv2.imread(str(frame_dir / f"{index:05d}.jpg")),
+                    cv2.COLOR_BGR2RGB,
+                )
+                _save_rgb(
+                    segframes / f"{index:05d}.jpg",
+                    np.where(mask[..., None], rgb, 255).astype(np.uint8),
+                )
     mapping = completion_dir / "frame_mapping.json"
     _write_observation_mapping(mapping, "completion", merged_specs, mask_folder)
     observations, skipped = _collect_observations(
-        mapping, mask_folder, session.cameras, merged_cameras, session.config.empty_mask_threshold
+        mapping,
+        mask_folder,
+        session.cameras,
+        merged_cameras,
+        session.config.empty_mask_threshold,
     )
     return merged_specs, merged_cameras, observations, skipped, quality
 
@@ -1394,7 +1277,13 @@ def _run_completion(
     completion_dir: Path,
     full_ring: bool,
     gaussians: GaussianModel,
-) -> tuple[list[CameraSpec], dict[str, Any], list[Observation], list[int], dict[int, dict]]:
+) -> tuple[
+    list[CameraSpec],
+    dict[str, Any],
+    list[Observation],
+    list[int],
+    dict[int, dict[str, Any]],
+]:
     """Run either sampling path in one explicit Gaussian rendering domain."""
     if full_ring:
         return _run_full_ring_completion(
@@ -1408,118 +1297,143 @@ def _run_completion(
     )
     mapping_path = completion_dir / "frame_mapping.json"
     _write_observation_mapping(mapping_path, "completion", specs)
-    # Release temporary rendering cache, not the live model needed for votes.
     _release_cuda()
     masks, quality = _call_sam(frame_dir, session.query, session.config.api_url)
     _freeze_query_anchor(masks, initial, session.query.object_name)
     _write_observation_mapping(mapping_path, "completion", specs, masks)
     observations, skipped = _collect_observations(
-        mapping_path, masks, session.cameras, cameras, session.config.empty_mask_threshold
+        mapping_path,
+        masks,
+        session.cameras,
+        cameras,
+        session.config.empty_mask_threshold,
     )
     return specs, cameras, observations, skipped, quality
-
-
-def _run_building_background_evidence(
-    session: SegmentationSession,
-    initial: dict[str, Any],
-    virtual_specs: list[CameraSpec],
-    planning_target: np.ndarray,
-    full_ring: bool,
-    require_sam_quality: bool,
-    source_model: BorrowedGaussianModel | None = None,
-) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Render, segment and vote in the original scene before selecting pool rows.
-
-    The full-scene SAM masks are never projected against the coarse model.
-    Only the resulting background veto crosses into the main vote matrix.
-    """
-    directory = _create_stage_directory(session.output_dir, "background_evidence")
-    with _source_model_scope(session.ctx, source_model) as source:
-        specs, cameras, observations, skipped, quality = _run_completion(
-            session, initial, virtual_specs, directory, full_ring, source.model
-        )
-        observations, quality_records = _filter_observation_quality(
-            observations, session.query.query_camera_id, planning_target, quality,
-            session.config.sam_predicted_iou_threshold, require_sam_quality,
-            initial["support_xyz"],
-        )
-        (directory / "mask_quality.json").write_text(
-            json.dumps(quality_records, indent=2), encoding="utf-8"
-        )
-        indices = initial["coarse_indices"].to(source.model.get_xyz.device)
-        if not np.array_equal(
-            source.model.get_xyz[indices].detach().cpu().numpy(), initial["coarse_xyz"]
-        ):
-            raise ValueError("Full-scene evidence no longer matches the initial candidate pool")
-        observations = [
-            replace(item, vote_mode="rendered_full")
-            if item.camera_id == session.query.query_camera_id else item
-            for item in observations
-        ]
-        votes = _project_gaussian_votes(
-            source.model.get_xyz, observations, source.model, candidate_indices=indices
-        )
-        separated_veto = _full_scene_background_veto(
-            votes, observations, planning_target, session.query.query_camera_id
-        )
-        uncorroborated_veto = _uncorroborated_background_veto(
-            votes, observations, session.query.query_camera_id,
-        )
-        veto = (separated_veto | uncorroborated_veto).cpu()
-        np.savez_compressed(
-            directory / 'votes.npz', votes=votes.detach().cpu().numpy().astype(np.int8),
-            source_global_indices=indices.detach().cpu().numpy(),
-            camera_ids=np.asarray([item.camera_id for item in observations]),
-            vote_modes=np.asarray([item.vote_mode for item in observations]),
-            two_direction_veto=separated_veto.cpu().numpy(),
-            uncorroborated_veto=uncorroborated_veto.cpu().numpy(),
-        )
-        info = {
-            "render_domain": "full_scene",
-            "rendered_views": len(specs),
-            "valid_masks": len(observations),
-            "negative_capable_masks": sum(
-                item.vote_mode == "rendered_full" and item.camera_id != session.query.query_camera_id
-                for item in observations
-            ),
-            "skipped_mask_indices": skipped,
-            "minimum_separation_degrees": BACKGROUND_VETO_SEPARATION_DEGREES,
-            "vetoed_gaussians": int(veto.sum()),
-            "two_direction_vetoed_gaussians": int(separated_veto.sum()),
-            "uncorroborated_background_vetoed_gaussians": int(uncorroborated_veto.sum()),
-            "additional_uncorroborated_vetoed_gaussians": int(
-                (uncorroborated_veto & ~separated_veto).sum()
-            ),
-            "camera_ids": [item.camera_id for item in observations],
-            "used_for_positive_votes": False,
-        }
-        (directory / "summary.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
-        del votes, observations
-        cameras.clear()
-        return veto, info
 
 
 def _apply_boundary_refinement(
     session: SegmentationSession,
     baseline_path: Path,
     camera_observations: list[Observation],
-) -> dict[str, Any]:
-    """Apply ABR from an uncompressed baseline using aligned observations."""
+    *,
+    source_model: BorrowedGaussianModel | None = None,
+    coarse_path: Path | None = None,
+    masks_by_id: dict[str, ThreeZoneMask] | None = None,
+    target_dir: Path | None = None,
+    active_dir: Path | None = None,
+) -> tuple[np.ndarray | None, np.ndarray, dict[str, Any]]:
+    """Apply occlusion-aware ABR + joint boundary fine-tuning + speck cleanup."""
     if not camera_observations:
-        raise ValueError("ABR requires at least one camera-bound observation")
-    eligible = [item for item in camera_observations
-                if getattr(item, "vote_mode", "") != "rendered_positive_only"]
+        raise ValueError("Edge refinement requires at least one camera-bound observation")
+    eligible = [
+        item
+        for item in camera_observations
+        if getattr(item, "vote_mode", "") != "rendered_positive_only"
+    ]
     if not eligible:
-        raise ValueError("ABR needs a query anchor or a reliable full mask")
+        raise ValueError("Edge refinement needs a query anchor or a reliable full mask")
+
+    from seg_utils.result_diagnostics import load_selection, resolve_active_result_dir
+
+    out_dir = Path(target_dir) if target_dir is not None else session.output_dir
+    if active_dir is None:
+        active_dir = resolve_active_result_dir(session.output_dir)
+    coarse_file = coarse_path or (session.output_dir / COARSE_FILENAME)
+
+    if (active_dir / "selection.npz").is_file() and coarse_file.is_file():
+        _, sel_data = load_selection(active_dir, resolve_active=False)
+        coarse_indices = sel_data["coarse_indices"]
+        baseline_indices = sel_data.get(
+            "baseline_indices", sel_data["selected_indices"]
+        )
+        fg_pool_idx = np.searchsorted(coarse_indices, baseline_indices)
+        if not np.array_equal(coarse_indices[fg_pool_idx], baseline_indices):
+            matches = np.isin(coarse_indices, baseline_indices)
+            fg_pool_idx = np.flatnonzero(matches)
+            baseline_indices = coarse_indices[fg_pool_idx]
+
+        if masks_by_id is None:
+            masks_by_id, _, _ = _saved_three_zone_masks(session, camera_observations)
+
+        support_radius = (
+            float(session.object_support.radius)
+            if session.object_support is not None
+            else 1.0
+        )
+        with (
+            _source_model_scope(session.ctx, source_model) as source_scope,
+            GaussianModelScope(session.ctx.sh_degree, coarse_file) as coarse_scope,
+        ):
+            abr_asset, abr_info = apply_domain_abr(
+                source_scope.model,
+                coarse_scope.model,
+                fg_pool_idx,
+                baseline_indices,
+                camera_observations,
+                session.query.query_camera_id,
+                masks_by_id,
+                support_radius,
+                min_compression=session.config.abr_min_compression,
+                tolerance_ratio=session.config.abr_tolerance_ratio,
+            )
+            refined_asset, refine_info = refine_foreground_edges(
+                source_scope.model,
+                coarse_scope.model,
+                fg_pool_idx,
+                baseline_indices,
+                camera_observations,
+                session.query.query_camera_id,
+                masks_by_id,
+                support_radius,
+                init_scales=abr_asset.scales,
+                steps=session.config.fg_refine_steps,
+                speck_governance=session.config.use_speck_governance,
+            )
+            compression_path = out_dir / COMPRESSION_FILENAME
+            save_foreground_asset_ply(
+                source_scope.model, refined_asset, compression_path
+            )
+            segment_path = out_dir / SEGMENT_FILENAME
+            shutil.copy2(compression_path, segment_path)
+
+        _release_cuda()
+        return (
+            refined_asset.kept_ids,
+            refined_asset.pruned_ids,
+            {
+                "applied": True,
+                "min_compression": session.config.abr_min_compression,
+                "tolerance_ratio": session.config.abr_tolerance_ratio,
+                "fg_refine_steps": session.config.fg_refine_steps,
+                "use_speck_governance": session.config.use_speck_governance,
+                "original_points": int(len(baseline_indices)),
+                "compressed_points": int(abr_info["compressed_points"]),
+                "trainable_points": int(refine_info["trainable"]),
+                "pruned_speck_points": int(refine_info["pruned"]),
+                "final_points": int(len(refined_asset.kept_ids)),
+                "aligned_views": len(eligible),
+                "positive_only_views_excluded": len(camera_observations)
+                - len(eligible),
+                "seconds": round(
+                    float(abr_info.get("seconds", 0.0))
+                    + float(refine_info.get("seconds", 0.0)),
+                    3,
+                ),
+                "output": COMPRESSION_FILENAME,
+            },
+        )
+
+    # Fallback for standalone/query-only baseline_path without selection.npz.
+    from seg_utils.boundary_compression import compute_boundary_compression_axes
+
     cameras = [item.render_camera for item in eligible]
     masks = [item.mask for item in eligible]
-
     gaussians = _load_gaussians(session.ctx, baseline_path)
     gaussian_count = len(gaussians.get_xyz)
     if gaussian_count == 0:
         del gaussians
         _release_cuda()
-        raise ValueError("ABR cannot refine an empty 3DGS model")
+        raise ValueError("Edge refinement cannot refine an empty 3DGS model")
 
     render_metadata = []
     with torch.no_grad():
@@ -1544,17 +1458,12 @@ def _apply_boundary_refinement(
     for camera in cameras:
         world_to_camera = torch.eye(4, dtype=torch.float32, device=device)
         world_to_camera[:3, :3] = torch.as_tensor(
-            camera.R,
-            dtype=torch.float32,
-            device=device,
+            camera.R, dtype=torch.float32, device=device
         ).T
         world_to_camera[:3, 3] = torch.as_tensor(
-            camera.T,
-            dtype=torch.float32,
-            device=device,
+            camera.T, dtype=torch.float32, device=device
         )
         view_matrices.append(world_to_camera)
-
         fx = camera.image_width / (2.0 * np.tan(camera.FoVx / 2.0))
         fy = camera.image_height / (2.0 * np.tan(camera.FoVy / 2.0))
         intrinsics.append(
@@ -1583,33 +1492,32 @@ def _apply_boundary_refinement(
         ).to(gaussians._scaling.device)
         gaussians._scaling.data[indices] += log_factors
 
-    compression_path = session.output_dir / COMPRESSION_FILENAME
-    all_indices = torch.arange(
-        gaussian_count,
-        device=gaussians.get_xyz.device,
-    )
+    compression_path = out_dir / COMPRESSION_FILENAME
+    all_indices = torch.arange(gaussian_count, device=gaussians.get_xyz.device)
     save_gs(gaussians, all_indices, str(compression_path))
-    segment_path = session.output_dir / SEGMENT_FILENAME
+    segment_path = out_dir / SEGMENT_FILENAME
     shutil.copy2(compression_path, segment_path)
-
-    if compressed_count:
-        del indices, log_factors
     del gaussians
-    del metadata, world_to_camera
-    del render_metadata, rotations, scales
-    del view_matrices, intrinsics, mask_tensors
-    del compression_factors, compressed, all_indices
     _release_cuda()
-    return {
-        "applied": True,
-        "min_compression": session.config.abr_min_compression,
-        "tolerance_ratio": session.config.abr_tolerance_ratio,
-        "original_points": gaussian_count,
-        "compressed_points": compressed_count,
-        "aligned_views": len(cameras),
-        "positive_only_views_excluded": len(camera_observations) - len(eligible),
-        "output": COMPRESSION_FILENAME,
-    }
+    return (
+        None,
+        np.empty(0, dtype=np.int64),
+        {
+            "applied": True,
+            "min_compression": session.config.abr_min_compression,
+            "tolerance_ratio": session.config.abr_tolerance_ratio,
+            "fg_refine_steps": 0,
+            "use_speck_governance": session.config.use_speck_governance,
+            "original_points": gaussian_count,
+            "compressed_points": compressed_count,
+            "trainable_points": compressed_count,
+            "pruned_speck_points": 0,
+            "final_points": gaussian_count,
+            "aligned_views": len(cameras),
+            "positive_only_views_excluded": len(camera_observations) - len(eligible),
+            "output": COMPRESSION_FILENAME,
+        },
+    )
 
 
 def _render_final_previews(
@@ -1637,12 +1545,41 @@ def _render_final_previews(
         previews.append(image)
         del camera, alphas, render_meta
     del gaussians
-    torch.cuda.empty_cache()
+    _release_cuda()
     return previews
 
 
-def _load_result_params(state: ArbitraryPostprocessState) -> dict[str, Any]:
-    params_path = state.session.output_dir / PARAMS_FILENAME
+def _allocate_staging_dir(root_dir: Path) -> Path:
+    staging_dir = Path(root_dir) / "revisions" / f"rev_{uuid.uuid4().hex[:12]}"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    return staging_dir
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path = Path(path)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent,
+            prefix=f".{path.stem}_",
+            suffix=".json",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump(payload, stream, indent=2, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _load_result_params(active_dir: Path) -> dict[str, Any]:
+    params_path = active_dir / PARAMS_FILENAME
     try:
         params = json.loads(params_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -1655,284 +1592,594 @@ def _load_result_params(state: ArbitraryPostprocessState) -> dict[str, Any]:
 def _save_result_params(
     state: ArbitraryPostprocessState,
     params: dict[str, Any],
+    *,
+    target_dir: Path | None = None,
 ) -> None:
-    (state.session.output_dir / PARAMS_FILENAME).write_text(
-        json.dumps(params, indent=2, ensure_ascii=False),
-        encoding="utf-8",
+    out_dir = Path(target_dir) if target_dir is not None else state.session.output_dir
+    _write_json_atomic(out_dir / PARAMS_FILENAME, params)
+
+
+def _ownership_selection(
+    ctx: Any,
+    config: ArbitraryViewConfig,
+    coarse: np.ndarray,
+    foreground: np.ndarray,
+    views: tuple[ownership.OwnershipView, ...],
+    source_model: BorrowedGaussianModel | None,
+    *,
+    cache: _OwnershipEvidenceCache | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Stage 6a: Select additional newly-exposed coarse rows after hiding foreground."""
+    min_share = config.ownership_min_foreground_share
+    min_angle = config.ownership_min_positive_view_separation_degrees
+    info: dict[str, Any] = {
+        "enabled": config.use_ownership,
+        "applied": False,
+        "extra_gaussians": 0,
+        "min_foreground_share": min_share,
+        "min_positive_view_separation_degrees": min_angle,
+        "camera_ids": [view.camera.camera_id for view in views],
+        "signed_view_count": sum(bool(view.weights[..., 1].any()) for view in views),
+        "evidence_reused": False,
+    }
+    extra = np.empty(0, dtype=np.int64)
+    if not config.use_ownership:
+        info["reason"] = "disabled"
+    elif not ownership.has_separated_positives(views, min_angle):
+        info["reason"] = "insufficient_views"
+    else:
+        candidates = np.setdiff1d(coarse, foreground)
+        if not candidates.size or not foreground.size:
+            info["reason"] = "no_candidates"
+            return extra, info
+        evidence = None
+        if cache is not None:
+            binding = {
+                "source": continuous_voting.file_identity(_original_ply_path(ctx)),
+                "foreground": continuous_voting.array_digest(foreground),
+                "candidates": continuous_voting.array_digest(candidates),
+                "views": id(views),
+            }
+            if cache.binding == binding:
+                evidence = cache.evidence
+        if evidence is None:
+            with _source_model_scope(ctx, source_model) as source:
+                evidence = ownership.render_exposure_evidence(
+                    source.model, foreground, candidates, views
+                )
+            if cache is not None:
+                cache.binding, cache.evidence = binding, evidence
+        else:
+            info["evidence_reused"] = True
+        extra = candidates[evidence.select(min_share, min_angle)]
+        info.update(applied=True, extra_gaussians=len(extra))
+    return extra, info
+
+
+def _contour_prune_selection(
+    ctx: Any,
+    config: ArbitraryViewConfig,
+    foreground: np.ndarray,
+    ownership_extra: np.ndarray,
+    fit_observations: tuple[Observation, ...] | list[Observation],
+    planning_target: np.ndarray,
+    source_model: BorrowedGaussianModel | None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Stage 6b: Run 3-layer depth-slab inpaint contour prune on S \\ (foreground U ownership)."""
+    info: dict[str, Any] = {
+        "enabled": config.use_inpaint_contour_prune,
+        "applied": False,
+        "pruned_gaussians": 0,
+        "steps": config.contour_prune_steps,
+        "deep_contour_cleanup": config.use_deep_contour_cleanup,
+        "early_stop": config.contour_prune_early_stop,
+    }
+    if not config.use_inpaint_contour_prune or config.contour_prune_steps <= 0:
+        info["reason"] = "disabled"
+        return np.empty(0, dtype=np.int64), info
+    if not len(foreground) or not len(fit_observations):
+        info["reason"] = "no_candidates"
+        return np.empty(0, dtype=np.int64), info
+
+    deletion = (
+        np.union1d(foreground, ownership_extra)
+        if len(ownership_extra)
+        else np.asarray(foreground, dtype=np.int64)
+    )
+    fit_cameras = [obs.camera_spec for obs in fit_observations]
+    with _source_model_scope(ctx, source_model) as source:
+        pruned, _, prune_info = run_inpaint_contour_prune(
+            source.model,
+            foreground,
+            deletion,
+            fit_cameras,
+            np.asarray(planning_target, dtype=np.float64),
+            steps=config.contour_prune_steps,
+            early_stop=config.contour_prune_early_stop,
+            contour_cleanup=config.use_deep_contour_cleanup,
+        )
+    info.update(
+        applied=bool(prune_info.get("applied", True)),
+        pruned_gaussians=int(len(pruned)),
+        candidates=int(prune_info.get("candidates", 0)),
+        local_candidates=int(prune_info.get("local_candidates", 0)),
+        floor_protected=int(prune_info.get("floor_protected", 0)),
+        steps_run=int(prune_info.get("steps_run", 0)),
+        safety_fraction=float(prune_info.get("safety_fraction", 0.0)),
+        worst_external_change=float(prune_info.get("worst_external_change", 0.0)),
+        prep_seconds=float(prune_info.get("prep_seconds", 0.0)),
+        prebake_seconds=float(prune_info.get("prebake_seconds", 0.0)),
+        train_seconds=float(prune_info.get("train_seconds", 0.0)),
+        safety_seconds=float(prune_info.get("safety_seconds", 0.0)),
+        total_seconds=float(prune_info.get("total_seconds", 0.0)),
+    )
+    return pruned, info
+
+
+def _compute_edge_pruned_audit(
+    edge_pruned_indices: np.ndarray,
+    ownership_indices: np.ndarray,
+    contour_prune_indices: np.ndarray,
+) -> dict[str, int]:
+    """Audit how ABR/FT-pruned coarse rows map into background cleanup stages."""
+    ep = np.unique(np.asarray(edge_pruned_indices, dtype=np.int64))
+    if not ep.size:
+        return {
+            "edge_pruned_total": 0,
+            "in_ownership": 0,
+            "in_contour_prune": 0,
+            "returned_to_background": 0,
+        }
+    own = np.asarray(ownership_indices, dtype=np.int64)
+    cp = np.asarray(contour_prune_indices, dtype=np.int64)
+    in_own = np.isin(ep, own)
+    in_cp = np.isin(ep, cp)
+    return {
+        "edge_pruned_total": int(len(ep)),
+        "in_ownership": int(in_own.sum()),
+        "in_contour_prune": int(in_cp.sum()),
+        "returned_to_background": int((~(in_own | in_cp)).sum()),
+    }
+
+
+def _run_background_cleanup_stages(
+    session: SegmentationSession,
+    coarse_indices: np.ndarray,
+    foreground_indices: np.ndarray,
+    edge_pruned_indices: np.ndarray,
+    ownership_views: tuple[ownership.OwnershipView, ...],
+    fit_observations: tuple[Observation, ...] | list[Observation],
+    planning_target: Any,
+    source_model: BorrowedGaussianModel | None,
+    *,
+    cache: _OwnershipEvidenceCache | None = None,
+    virtual_specs_present: bool = True,
+    target_dir: Path | None = None,
+) -> tuple[
+    np.ndarray,
+    dict[str, Any],
+    np.ndarray,
+    dict[str, Any],
+    dict[str, int],
+    str | None,
+]:
+    """Run Ownership -> ContourPrune -> background export in a single shared order."""
+    extra, ownership_info = _ownership_selection(
+        session.ctx,
+        session.config,
+        coarse_indices,
+        foreground_indices,
+        ownership_views,
+        source_model,
+        cache=cache,
+    )
+    if virtual_specs_present:
+        contour_pruned, contour_info = _contour_prune_selection(
+            session.ctx,
+            session.config,
+            foreground_indices,
+            extra,
+            fit_observations,
+            np.asarray(planning_target, dtype=np.float64),
+            source_model,
+        )
+    else:
+        contour_pruned = np.empty(0, dtype=np.int64)
+        contour_info = {
+            "enabled": session.config.use_inpaint_contour_prune,
+            "applied": False,
+            "pruned_gaussians": 0,
+            "reason": "query_only",
+        }
+    edge_pruned_audit = _compute_edge_pruned_audit(
+        edge_pruned_indices, extra, contour_pruned
+    )
+    background_path = _export_arbitrary_background(
+        session, foreground_indices, extra, contour_pruned, target_dir=target_dir
+    )
+    return (
+        extra,
+        ownership_info,
+        contour_pruned,
+        contour_info,
+        edge_pruned_audit,
+        background_path,
+    )
+
+
+def _export_arbitrary_background(
+    session: SegmentationSession,
+    foreground: np.ndarray,
+    ownership_extra: np.ndarray,
+    contour_pruned: np.ndarray = np.empty(0, dtype=np.int64),
+    *,
+    target_dir: Path | None = None,
+) -> str | None:
+    if not session.config.save_background:
+        return None
+    from seg_utils.result_diagnostics import export_subset, removal_indices
+
+    out_dir = Path(target_dir) if target_dir is not None else session.output_dir
+    return str(
+        export_subset(
+            _original_ply_path(session.ctx),
+            out_dir / BACKGROUND_FILENAME,
+            removal_indices(foreground, ownership_extra, contour_pruned),
+            invert=True,
+            allow_empty=True,
+        )
     )
 
 
 def update_arbitrary_voting_threshold(
     state: ArbitraryPostprocessState,
     new_threshold: float,
-    voting_method: Optional[str] = None,
-) -> dict[str, Any]:
-    """只更新投票，撤销旧连通和 ABR；不消费未提交的连通参数。"""
-    config = replace(state.session.config, voting_threshold=float(new_threshold),
-                     voting_method=voting_method or state.session.config.voting_method)
-    return _update_cached_selection(state, config, apply_connectivity=False,
-                                    action="update_voting_threshold")
-
-
-def update_arbitrary_connectivity(
-    state: ArbitraryPostprocessState,
     *,
-    enabled: bool,
-    core_min_positive_views: int,
-    core_min_view_separation_degrees: float,
-    connectivity_scale_multiplier: float,
+    use_hidden_bg_filter: bool | None = None,
+    source_model: BorrowedGaussianModel | None = None,
 ) -> dict[str, Any]:
-    """对最近确认的投票结果应用或移除连通；投票阈值来自已保存配置。"""
-    config = replace(
-        state.session.config,
-        use_3d_connectivity=enabled,
-        core_min_positive_views=int(core_min_positive_views),
-        core_min_view_separation_degrees=float(core_min_view_separation_degrees),
-        connectivity_scale_multiplier=float(connectivity_scale_multiplier),
-    )
-    return _update_cached_selection(state, config, apply_connectivity=enabled,
-                                    action="update_connectivity")
-
-
-def _saved_dino_masks(session, observations):
-    """Restore baked masks, never refit a Query head while changing voting."""
-    if not session.config.use_dino_local_positive_gate:
-        return {}
-    directory = session.output_dir / "completion/dino_local_positive"
-    quality = json.loads((directory / "quality.json").read_text())
-    if quality.get("enabled") is not True or "status" not in quality:
-        raise ValueError("Missing DINO provenance; rerun segmentation")
-    if quality["status"] != "ready":
-        if not quality.get("reason"):
-            raise ValueError("Unverifiable skipped DINO stage; rerun segmentation")
-        return {}
-    masks = {}
-    records = {record["camera_id"]: record for record in quality.get("views", [])}
-    for item in observations:
-        if item.camera_spec.source == "query":
-            continue
-        record = records.get(item.camera_id)
-        if record is None or record.get("sam_frame_idx") != item.sam_frame_idx:
-            raise ValueError("Saved DINO camera/frame mapping is incomplete; rerun segmentation")
-        path = directory / "masks" / f"{item.sam_frame_idx:05d}.png"
-        mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
-        if mask is None or mask.shape != item.mask.shape:
-            raise ValueError(f"Missing or mismatched saved DINO mask: {path}")
-        if np.any((mask > 0) & (item.mask == 0)):
-            raise ValueError(f"Saved DINO mask expands the original SAM mask: {path}")
-        masks[item.camera_id] = mask
-    return masks
-
-
-def _continuous_evidence(session, coarse_path, indices, observations, gaussians, masks,
-                         *, raw=None, gated=None, require_full_query=True, source_model=None):
-    """Reuse rendered masses; old results need one explicit migration, without SAM/DINO.
-
-    A legacy run can save supplemental masses before full-scene Query evidence is
-    available. The full_query flag prevents consuming that partial cache as votes.
-    """
-    indices = np.asarray(indices, dtype=np.int64)
-    source = _original_ply_path(session.ctx)
-    binding = continuous_voting.completion_binding(
-        source, coarse_path, indices, observations, masks, _dino_gate_cache_signature(session.config))
-    path = session.output_dir / continuous_voting.EVIDENCE_FILENAME
-    cached = continuous_voting.load_cache(path, binding)
-    queries = [i for i, item in enumerate(observations) if item.camera_spec.source == "query"]
-    if len(queries) != 1:
-        raise ValueError("Continuous voting requires exactly one full-scene Query")
-    query_column = queries[0]
-    query = observations[query_column]
-    full_query = False
-    if cached is not None:
-        evidence = cached["evidence"]
-        full_query = bool(cached["full_query"].item())
-        if evidence.shape != (len(indices), len(observations), 3):
-            raise ValueError("Continuous cache shape does not match coarse rows and views")
-        if full_query or not require_full_query:
-            return evidence
-    else:
-        raw, gated = raw or {}, gated or {}
-        evidence = np.zeros((len(indices), len(observations), 3), dtype=np.float32)
-        for column, item in enumerate(observations):
-            if column == query_column:
-                continue
-            if item.vote_mode not in {"rendered_full", "rendered_positive_only"}:
-                raise ValueError("Continuous voting requires saved rendered completion modes")
-            values = raw.get(item.camera_id)
-            if values is None:
-                values = mask_render_evidence(gaussians, item.camera_spec, item.mask).detach().cpu().numpy()
-            evidence[:, column, :2] = values
-            foreground = gated.get(item.camera_id)
-            if foreground is None and item.camera_id in masks:
-                foreground = mask_render_evidence(
-                    gaussians, item.camera_spec, masks[item.camera_id])[:, 0].detach().cpu().numpy()
-            evidence[:, column, 2] = values[:, 0] if foreground is None else foreground
-    query_path = session.output_dir / "query" / continuous_voting.QUERY_EVIDENCE_FILENAME
-    query_binding = continuous_voting.query_binding(source, indices, query)
-    query_cache = continuous_voting.load_cache(query_path, query_binding)
-    if query_cache is None and require_full_query:
-        with _source_model_scope(session.ctx, source_model) as full:
-            rows = torch.from_numpy(indices).to(full.model.get_xyz.device)
-            if rows.numel() and int(rows.max()) >= len(full.model.get_xyz):
-                raise ValueError("Coarse source rows are outside the original scene")
-            if not torch.allclose(full.model.get_xyz[rows], gaussians.get_xyz):
-                raise ValueError("Coarse geometry no longer matches the original source rows")
-            values = mask_render_evidence(full.model, query.camera_spec, query.mask)[rows].detach().cpu().numpy()
-        continuous_voting.save_cache(query_path, query_binding, evidence=values)
-        query_cache = {"evidence": values}
-    if query_cache is not None:
-        values = query_cache["evidence"]
-        if values.shape != (len(indices), 2):
-            raise ValueError("Full-scene Query evidence does not match coarse rows")
-        evidence[:, query_column, :2] = values
-        evidence[:, query_column, 2] = values[:, 0]
-        full_query = True
-    continuous_voting.save_cache(path, binding, evidence=evidence, full_query=full_query)
-    return evidence
-
-
-def _continuous_selection(evidence, observations, veto, threshold):
-    return continuous_voting.aggregate(
-        evidence, [item.vote_mode != "rendered_positive_only" for item in observations],
-        veto, threshold,
+    """Update continuous voting threshold and optional hidden-BG filter; reset edge refinement."""
+    from seg_utils.result_diagnostics import (
+        load_selection,
+        publish_result_version,
+        resolve_active_result_dir,
+        save_selection,
+        stage_decisions,
     )
 
-
-def _select_result_indices(votes, gaussians, observations, planning_target, config, *,
-                           apply_connectivity, trusted_support=None, voting_indices=None):
-    """选择两个独立阶段之一；关闭连通时不检查核心票数或方向条件。"""
-    if apply_connectivity:
-        indices, diagnostics = _select_connected_vote_indices(
-            votes, gaussians.get_xyz, gaussians.get_scaling, observations,
-            planning_target, config, trusted_support, voting_indices=voting_indices,
+    if not state.supports_voting_update:
+        raise ValueError(
+            "Voting threshold updates require multi-view completion evidence"
         )
-        diagnostics['applied'] = True
-        return indices, diagnostics
-    indices = voting_indices
-    if indices is None:
-        indices = _select_vote_indices(votes, config.voting_threshold)
-    if indices.numel() == 0:
-        raise ValueError("Multi-view voting selected no Gaussian candidates")
-    return indices, dict(strategy='connectivity_not_applied', applied=False,
-                         accepted_views=len(observations), voting_candidates=int(indices.numel()),
-                         retained_gaussians=int(indices.numel()))
-
-
-def _update_cached_selection(state, next_config, *, apply_connectivity, action):
-    """共用缓存读取和结果持久化，两个按钮分别决定本次执行的阶段。"""
+    next_config = replace(
+        state.session.config,
+        voting_threshold=float(new_threshold),
+        use_hidden_bg_filter=(
+            state.session.config.use_hidden_bg_filter
+            if use_hidden_bg_filter is None
+            else bool(use_hidden_bg_filter)
+        ),
+    )
     next_config.validate()
-    params = _load_result_params(state)
-    votes, source_global_indices = _load_vote_cache(state)
+    root_dir = state.session.output_dir
+    active_dir = resolve_active_result_dir(root_dir)
+    params = _load_result_params(active_dir)
+
+    _, identities = load_selection(active_dir, resolve_active=False)
+    source_global_indices = np.asarray(identities["coarse_indices"], dtype=np.int64)
     gaussians = _load_gaussians(state.session.ctx, state.vote_source_path)
-    if len(gaussians.get_xyz) != votes.shape[0]:
+    if len(gaussians.get_xyz) != len(source_global_indices):
         del gaussians
         _release_cuda()
-        raise ValueError("Vote cache no longer matches the coarse 3DGS model")
-    continuous = None
-    voting_indices = _select_vote_indices(torch.from_numpy(votes), next_config.voting_threshold)
+        raise ValueError(
+            "Continuous evidence source identities do not match the coarse 3DGS model"
+        )
+
     try:
-        if next_config.voting_method == "continuous":
-            from seg_utils.result_diagnostics import saved_filter_removed, load_selection
-            # Validate persisted source identity before migrating an old evidence cache.
-            _, identities = load_selection(state.session.output_dir)
-            if not np.array_equal(identities["coarse_indices"], source_global_indices):
-                raise ValueError("Continuous evidence source identities do not match the coarse pool")
-            masks = _saved_dino_masks(state.session, state.observations)
-            evidence = _continuous_evidence(
-                state.session, state.vote_source_path, source_global_indices,
-                state.observations, gaussians, masks,
+        masks_by_id, gated_masks, exempt_masks = _saved_three_zone_masks(
+            state.session, state.observations
+        )
+        evidence = _continuous_evidence(
+            state.session,
+            state.vote_source_path,
+            source_global_indices,
+            state.observations,
+            gaussians,
+            gated_masks,
+            masks_by_id=masks_by_id,
+            exempt_masks=exempt_masks,
+            source_model=source_model,
+        )
+        continuous = _continuous_selection(
+            evidence, state.observations, next_config.voting_threshold
+        )
+        voting_pool_indices = continuous.indices
+        if voting_pool_indices.size == 0:
+            raise ValueError("Multi-view voting selected no Gaussian candidates")
+
+        fit_obs = list(state.active_fit_observations)
+        if next_config.use_hidden_bg_filter and len(fit_obs) > 1:
+            support_radius = (
+                float(state.session.object_support.radius)
+                if state.session.object_support is not None
+                else 1.0
             )
-            removed = saved_filter_removed(state.session.output_dir, source_global_indices,
-                                           next_config.use_full_scene_background_veto)
-            continuous = _continuous_selection(evidence, state.observations, removed, next_config.voting_threshold)
-            voting_indices = torch.from_numpy(continuous.indices)
-            del evidence
-        fine_indices, geometric_filter = _select_result_indices(
-            torch.from_numpy(votes).to(gaussians.get_xyz.device), gaussians,
-            state.observations, np.asarray(state.planning_target, dtype=np.float32), next_config,
-            apply_connectivity=apply_connectivity, trusted_support=state.session.object_support,
-            voting_indices=voting_indices.to(gaussians.get_xyz.device),
+            with _source_model_scope(state.session.ctx, source_model) as source_scope:
+                baseline_pool_indices, baseline_global_indices, hidden_bg_info = (
+                    filter_hidden_background(
+                        source_scope.model,
+                        gaussians,
+                        voting_pool_indices,
+                        source_global_indices[voting_pool_indices],
+                        fit_obs,
+                        state.session.query.query_camera_id,
+                        masks_by_id,
+                        support_radius,
+                    )
+                )
+        else:
+            baseline_pool_indices = voting_pool_indices
+            baseline_global_indices = source_global_indices[voting_pool_indices]
+            hidden_bg_info = {
+                "enabled": False,
+                "initial": int(len(voting_pool_indices)),
+                "kept": int(len(voting_pool_indices)),
+                "removed": 0,
+            }
+
+        staging_dir = _allocate_staging_dir(root_dir)
+        staged_baseline = staging_dir / FINE_FILENAME
+        fine_indices_t = torch.from_numpy(
+            baseline_pool_indices.astype(np.int64, copy=False)
+        ).to(gaussians.get_xyz.device)
+        save_gs(gaussians, fine_indices_t, str(staged_baseline))
+    except Exception:
+        if "staging_dir" in locals():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    finally:
+        del gaussians
+        _release_cuda()
+
+    try:
+        stages = stage_decisions(
+            len(source_global_indices),
+            voting_pool_indices,
+            continuous.has_evidence,
+            hidden_bg_kept_pool_indices=baseline_pool_indices,
+            hidden_bg_applied=next_config.use_hidden_bg_filter,
+        )
+        stages.update(
+            continuous_score=continuous.score,
+            positive_mass=continuous.positive_mass,
+            negative_mass=continuous.negative_mass,
+        )
+
+        segment_path = staging_dir / SEGMENT_FILENAME
+        shutil.copy2(staged_baseline, segment_path)
+
+        extra, ownership_info = _ownership_selection(
+            state.session.ctx,
+            next_config,
+            source_global_indices,
+            baseline_global_indices,
+            state.ownership_views,
+            source_model,
+            cache=state.ownership_cache,
+        )
+        contour_pruned = np.empty(0, dtype=np.int64)
+
+        background_path = _export_arbitrary_background(
+            state.session,
+            baseline_global_indices,
+            extra,
+            contour_pruned,
+            target_dir=staging_dir,
+        )
+        save_selection(
+            staging_dir,
+            _original_ply_path(state.session.ctx),
+            source_global_indices,
+            baseline_global_indices,
+            baseline_indices=baseline_global_indices,
+            edge_pruned_indices=np.empty(0, dtype=np.int64),
+            stages=stages,
+            ownership_indices=extra,
+            contour_prune_indices=contour_pruned,
+        )
+
+        params["config"] = asdict(next_config)
+        params["view_completion"]["voting_threshold"] = next_config.voting_threshold
+        params["view_completion"]["voting_candidates"] = int(len(voting_pool_indices))
+        params["view_completion"]["hidden_bg_filter"] = hidden_bg_info
+        params["post_processing"]["boundary_compression"] = {
+            "applied": False,
+            "reason": "Reset by update_voting_threshold",
+        }
+        params["post_processing"]["contour_prune"] = {
+            "applied": False,
+            "reason": "Reset by update_voting_threshold",
+        }
+        params["post_processing"]["edge_pruned_audit"] = _compute_edge_pruned_audit(
+            np.empty(0, dtype=np.int64), extra, contour_pruned
+        )
+        params["post_processing"]["last_interactive_action"] = "update_voting_threshold"
+        params["post_processing"]["revision_id"] = staging_dir.name
+        params["post_processing"]["ownership"] = ownership_info
+        params["final_gaussians"] = int(len(baseline_global_indices))
+        params["current_stage"] = "fine"
+        params["baseline_path"] = (
+            staged_baseline.resolve().relative_to(root_dir.resolve()).as_posix()
+        )
+        _save_result_params(state, params, target_dir=staging_dir)
+        publish_result_version(
+            root_dir,
+            staging_dir,
+            metadata={"action": "update_voting_threshold", "revision_id": staging_dir.name},
         )
     except Exception:
-        del gaussians
-        _release_cuda()
+        shutil.rmtree(staging_dir, ignore_errors=True)
         raise
-    from seg_utils.result_diagnostics import save_selection, stage_decisions, saved_filter_removed
-    stages = None
-    # Older caches may lack explicit veto identities; do not label their unknown
-    # rows as either vetoed or merely unseen.
-    if (not next_config.use_full_scene_background_veto
-            or (state.session.output_dir / 'background_evidence/votes.npz').exists()):
-        removed = saved_filter_removed(state.session.output_dir, source_global_indices,
-                                       next_config.use_full_scene_background_veto)
-        stages = stage_decisions(
-            votes, voting_indices, removed,
-            connectivity_applied=apply_connectivity,
-            has_evidence=None if continuous is None else continuous.has_evidence,
-        )
-        if continuous is not None:
-            stages.update(continuous_score=continuous.score,
-                          positive_mass=continuous.positive_mass, negative_mass=continuous.negative_mass)
-    save_selection(state.session.output_dir, _original_ply_path(state.session.ctx),
-                   source_global_indices, source_global_indices[fine_indices.detach().cpu().numpy()], stages=stages)
-    save_gs(gaussians, fine_indices, str(state.baseline_path))
-    del gaussians
-    _release_cuda()
 
-    segment_path = state.session.output_dir / SEGMENT_FILENAME
-    shutil.copy2(state.baseline_path, segment_path)
-
-    background_path = None
-    if next_config.save_background:
-        original_gaussians = _load_gaussians(state.session.ctx)
-        selected_rows = fine_indices.detach().cpu().numpy()
-        global_indices = torch.from_numpy(source_global_indices[selected_rows])
-        if global_indices.numel() and (
-            int(global_indices.min()) < 0
-            or int(global_indices.max()) >= len(original_gaussians.get_xyz)
-        ):
-            del original_gaussians
-            _release_cuda()
-            raise ValueError("Vote cache contains out-of-range original indices")
-        background_path = state.session.output_dir / BACKGROUND_FILENAME
-        save_background_gs(
-            original_gaussians,
-            global_indices,
-            str(background_path),
-        )
-        del original_gaussians, global_indices
-        _release_cuda()
-
-    params["config"] = asdict(next_config)
-    params["view_completion"]["voting_threshold"] = (
-        next_config.voting_threshold
-    )
-    params["view_completion"]["voting_method"] = next_config.voting_method
-    params["view_completion"]["query_vote_mode"] = (
-        "rendered_full_scene" if next_config.use_rendered_query_votes or next_config.voting_method == "continuous"
-        else "query_anchor")
-    params["view_completion"]["geometric_filter"] = geometric_filter
-    params["post_processing"]["boundary_compression"] = {
-        "applied": False,
-        "reason": "Reset by " + action,
-    }
-    params["post_processing"]["last_interactive_action"] = action
-    params["final_gaussians"] = int(fine_indices.numel())
-    params["current_stage"] = "fine"
-    _save_result_params(state, params)
     state.session.config = next_config
     return {
         "seg_path": str(segment_path),
-        "fine_path": str(state.baseline_path),
-        "background_path": str(background_path) if background_path else None,
+        "fine_path": str(staged_baseline),
+        "background_path": background_path,
+        "active_dir": str(staging_dir),
         "preview_images": [],
-        "final_gaussians": int(fine_indices.numel()),
-        "total_candidates": int(votes.shape[0]),
+        "final_gaussians": int(len(baseline_global_indices)),
+        "voting_candidates": int(len(voting_pool_indices)),
+        "total_candidates": int(len(source_global_indices)),
         "voting_threshold": next_config.voting_threshold,
-        "voting_method": next_config.voting_method,
-        "geometric_filter": geometric_filter,
+        "hidden_bg_filter": hidden_bg_info,
         "params": params,
         "current_stage": "fine",
+    }
+
+
+def update_arbitrary_ownership(
+    state: ArbitraryPostprocessState,
+    *,
+    enabled: bool,
+    min_foreground_share: float | None = None,
+    min_positive_view_separation_degrees: float | None = None,
+    use_inpaint_contour_prune: bool | None = None,
+    contour_prune_steps: int | None = None,
+    use_deep_contour_cleanup: bool | None = None,
+    contour_prune_early_stop: bool | None = None,
+    source_model: BorrowedGaussianModel | None = None,
+) -> dict[str, Any]:
+    """Update two-stage background cleanup (Exposure Cleanup + Inpaint Contour Prune)."""
+    from seg_utils.result_diagnostics import (
+        load_selection,
+        publish_result_version,
+        resolve_active_result_dir,
+        update_selection_ownership,
+    )
+
+    session = state.session
+    previous = session.config
+    config = replace(
+        previous,
+        use_ownership=bool(enabled),
+        ownership_min_foreground_share=(
+            previous.ownership_min_foreground_share
+            if min_foreground_share is None
+            else float(min_foreground_share)
+        ),
+        ownership_min_positive_view_separation_degrees=(
+            previous.ownership_min_positive_view_separation_degrees
+            if min_positive_view_separation_degrees is None
+            else float(min_positive_view_separation_degrees)
+        ),
+        use_inpaint_contour_prune=(
+            previous.use_inpaint_contour_prune
+            if use_inpaint_contour_prune is None
+            else bool(use_inpaint_contour_prune)
+        ),
+        contour_prune_steps=(
+            previous.contour_prune_steps
+            if contour_prune_steps is None
+            else int(contour_prune_steps)
+        ),
+        use_deep_contour_cleanup=(
+            previous.use_deep_contour_cleanup
+            if use_deep_contour_cleanup is None
+            else bool(use_deep_contour_cleanup)
+        ),
+        contour_prune_early_stop=(
+            previous.contour_prune_early_stop
+            if contour_prune_early_stop is None
+            else bool(contour_prune_early_stop)
+        ),
+    )
+    config.validate()
+    active_dir = resolve_active_result_dir(session.output_dir)
+    params = _load_result_params(active_dir)
+    _, raw_data = load_selection(active_dir, resolve_active=False)
+    data = {k: np.array(v, copy=True) for k, v in raw_data.items()}
+    coarse = data["coarse_indices"]
+    foreground = data["selected_indices"]
+
+    staging_dir = _allocate_staging_dir(session.output_dir)
+    try:
+        active_seg = active_dir / SEGMENT_FILENAME
+        staged_seg = staging_dir / SEGMENT_FILENAME
+        shutil.copy2(active_seg, staged_seg)
+        active_comp = active_dir / COMPRESSION_FILENAME
+        if active_comp.is_file():
+            shutil.copy2(active_comp, staging_dir / COMPRESSION_FILENAME)
+
+        extra, ownership_info = _ownership_selection(
+            session.ctx,
+            config,
+            coarse,
+            foreground,
+            state.ownership_views,
+            source_model,
+            cache=state.ownership_cache,
+        )
+
+        contour_pruned = data.get("contour_prune_indices", np.empty(0, dtype=np.int64))
+        contour_info = params.get("post_processing", {}).get("contour_prune")
+        run_stage2 = (
+            use_inpaint_contour_prune is not None
+            or contour_prune_steps is not None
+            or use_deep_contour_cleanup is not None
+            or contour_prune_early_stop is not None
+        )
+        session.config = config
+        if run_stage2:
+            contour_pruned, contour_info = _contour_prune_selection(
+                session.ctx,
+                config,
+                foreground,
+                extra,
+                state.active_fit_observations,
+                np.asarray(state.planning_target, dtype=np.float64),
+                source_model,
+            )
+
+        background_path = _export_arbitrary_background(
+            session, foreground, extra, contour_pruned, target_dir=staging_dir
+        )
+        update_selection_ownership(
+            staging_dir,
+            data,
+            extra,
+            contour_prune_indices=contour_pruned if run_stage2 else None,
+        )
+        params["config"] = asdict(config)
+        params.setdefault("post_processing", {})["ownership"] = ownership_info
+        if contour_info is not None:
+            params["post_processing"]["contour_prune"] = contour_info
+        params["post_processing"]["edge_pruned_audit"] = _compute_edge_pruned_audit(
+            data.get("edge_pruned_indices", np.empty(0, dtype=np.int64)),
+            extra,
+            contour_pruned,
+        )
+        params["post_processing"]["last_interactive_action"] = "update_ownership"
+        params["post_processing"]["revision_id"] = staging_dir.name
+        _save_result_params(state, params, target_dir=staging_dir)
+        publish_result_version(
+            session.output_dir,
+            staging_dir,
+            metadata={"action": "update_ownership", "revision_id": staging_dir.name},
+        )
+    except Exception:
+        session.config = previous
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+    return {
+        "seg_path": str(staged_seg),
+        "background_path": background_path,
+        "active_dir": str(staging_dir),
+        "ownership": ownership_info,
+        "contour_prune": contour_info,
+        "params": params,
+        "current_stage": params.get("current_stage", "fine"),
     }
 
 
@@ -1940,41 +2187,118 @@ def apply_arbitrary_boundary_refinement(
     state: ArbitraryPostprocessState,
     min_compression: float,
     tolerance_ratio: float,
+    *,
+    fg_refine_steps: int | None = None,
+    use_speck_governance: bool | None = None,
+    source_model: BorrowedGaussianModel | None = None,
 ) -> dict[str, Any]:
-    """Apply or update ABR idempotently from the current vote baseline."""
+    """Apply or update foreground edge refinement atomically via staged revision publish."""
+    from seg_utils.result_diagnostics import (
+        load_selection,
+        publish_result_version,
+        resolve_active_result_dir,
+        update_selection_refinement,
+    )
+
     next_config = replace(
         state.session.config,
         abr_min_compression=float(min_compression),
         abr_tolerance_ratio=float(tolerance_ratio),
+        fg_refine_steps=(
+            state.session.config.fg_refine_steps
+            if fg_refine_steps is None
+            else int(fg_refine_steps)
+        ),
+        use_speck_governance=(
+            state.session.config.use_speck_governance
+            if use_speck_governance is None
+            else bool(use_speck_governance)
+        ),
     )
     next_config.validate()
     previous_config = state.session.config
+    active_dir = resolve_active_result_dir(state.session.output_dir)
+    params = _load_result_params(active_dir)
+    baseline_path = state.resolve_baseline_path(params)
+    staging_dir = _allocate_staging_dir(state.session.output_dir)
     state.session.config = next_config
     try:
-        boundary_info = _apply_boundary_refinement(
+        kept_ids, pruned_ids, boundary_info = _apply_boundary_refinement(
             state.session,
-            state.baseline_path,
-            list(state.observations),
+            baseline_path,
+            list(state.active_fit_observations),
+            source_model=source_model,
+            coarse_path=state.vote_source_path,
+            target_dir=staging_dir,
+            active_dir=active_dir,
         )
-        segment_path = state.session.output_dir / SEGMENT_FILENAME
+        segment_path = staging_dir / SEGMENT_FILENAME
+        background_path = None
+        virtual_specs_present = (
+            params.get("view_completion", {}).get("strategy") != "query_only"
+        )
+        if kept_ids is not None and (active_dir / "selection.npz").is_file():
+            _, raw_sel = load_selection(active_dir, resolve_active=False)
+            sel_data = {k: np.array(v, copy=True) for k, v in raw_sel.items()}
+            (
+                extra,
+                ownership_info,
+                contour_pruned,
+                contour_info,
+                edge_pruned_audit,
+                background_path,
+            ) = _run_background_cleanup_stages(
+                state.session,
+                sel_data["coarse_indices"],
+                kept_ids,
+                pruned_ids,
+                state.ownership_views,
+                state.active_fit_observations,
+                state.planning_target,
+                source_model,
+                cache=state.ownership_cache,
+                virtual_specs_present=virtual_specs_present,
+                target_dir=staging_dir,
+            )
+            update_selection_refinement(
+                staging_dir,
+                sel_data,
+                kept_ids,
+                edge_pruned_indices=pruned_ids,
+                ownership_indices=extra,
+                contour_prune_indices=contour_pruned,
+            )
+            params["post_processing"]["ownership"] = ownership_info
+            params["post_processing"]["contour_prune"] = contour_info
+            params["post_processing"]["edge_pruned_audit"] = edge_pruned_audit
+
+        final_count = int(
+            boundary_info.get("final_points", boundary_info["original_points"])
+        )
+        params["config"] = asdict(next_config)
+        params["post_processing"]["boundary_compression"] = boundary_info
+        params["post_processing"]["last_interactive_action"] = "apply_abr"
+        params["post_processing"]["revision_id"] = staging_dir.name
+        params["final_gaussians"] = final_count
+        params["current_stage"] = "compression"
+        _save_result_params(state, params, target_dir=staging_dir)
+        publish_result_version(
+            state.session.output_dir,
+            staging_dir,
+            metadata={"action": "apply_abr", "revision_id": staging_dir.name},
+        )
     except Exception:
         state.session.config = previous_config
+        shutil.rmtree(staging_dir, ignore_errors=True)
         raise
 
-    params = _load_result_params(state)
-    params["config"] = asdict(next_config)
-    params["post_processing"]["boundary_compression"] = boundary_info
-    params["post_processing"]["last_interactive_action"] = "apply_abr"
-    params["final_gaussians"] = boundary_info["original_points"]
-    params["current_stage"] = "compression"
-    _save_result_params(state, params)
     return {
         "seg_path": str(segment_path),
-        "compression_path": str(
-            state.session.output_dir / COMPRESSION_FILENAME
-        ),
+        "compression_path": str(staging_dir / COMPRESSION_FILENAME),
+        "background_path": background_path,
+        "active_dir": str(staging_dir),
         "preview_images": [],
-        "final_gaussians": boundary_info["original_points"],
+        "final_gaussians": final_count,
         "boundary_compression": boundary_info,
         "params": params,
         "current_stage": "compression",
@@ -1983,29 +2307,99 @@ def apply_arbitrary_boundary_refinement(
 
 def remove_arbitrary_boundary_refinement(
     state: ArbitraryPostprocessState,
+    *,
+    source_model: BorrowedGaussianModel | None = None,
 ) -> dict[str, Any]:
-    """Restore the latest uncompressed voting baseline as segment.ply."""
-    if not state.baseline_path.is_file():
-        raise FileNotFoundError(
-            f"Uncompressed segmentation baseline is missing: {state.baseline_path}"
-        )
-    segment_path = state.session.output_dir / SEGMENT_FILENAME
-    shutil.copy2(state.baseline_path, segment_path)
-    params = _load_result_params(state)
-    params["config"] = asdict(state.session.config)
-    params["post_processing"]["boundary_compression"] = {
-        "applied": False,
-        "reason": "Removed interactively",
-    }
-    params["post_processing"]["last_interactive_action"] = "remove_abr"
-    params["current_stage"] = (
-        "fine" if state.supports_voting_update else "coarse"
+    """Restore the unrefined baseline F1 (fine.ply) and recompute background cleanup atomically."""
+    from seg_utils.result_diagnostics import (
+        load_selection,
+        publish_result_version,
+        resolve_active_result_dir,
+        update_selection_refinement,
     )
-    _save_result_params(state, params)
+
+    active_dir = resolve_active_result_dir(state.session.output_dir)
+    params = _load_result_params(active_dir)
+    baseline_path = state.resolve_baseline_path(params)
+    if not baseline_path.is_file():
+        raise FileNotFoundError(
+            f"Uncompressed segmentation baseline is missing: {baseline_path}"
+        )
+    staging_dir = _allocate_staging_dir(state.session.output_dir)
+    try:
+        segment_path = staging_dir / SEGMENT_FILENAME
+        shutil.copy2(baseline_path, segment_path)
+
+        final_count = int(params["final_gaussians"])
+        background_path = None
+        virtual_specs_present = (
+            params.get("view_completion", {}).get("strategy") != "query_only"
+        )
+        if (active_dir / "selection.npz").is_file():
+            _, raw_sel = load_selection(active_dir, resolve_active=False)
+            sel_data = {k: np.array(v, copy=True) for k, v in raw_sel.items()}
+            baseline = sel_data.get("baseline_indices", sel_data["selected_indices"])
+            empty_pruned = np.empty(0, dtype=np.int64)
+            (
+                extra,
+                ownership_info,
+                contour_pruned,
+                contour_info,
+                edge_pruned_audit,
+                background_path,
+            ) = _run_background_cleanup_stages(
+                state.session,
+                sel_data["coarse_indices"],
+                baseline,
+                empty_pruned,
+                state.ownership_views,
+                state.active_fit_observations,
+                state.planning_target,
+                source_model,
+                cache=state.ownership_cache,
+                virtual_specs_present=virtual_specs_present,
+                target_dir=staging_dir,
+            )
+            update_selection_refinement(
+                staging_dir,
+                sel_data,
+                baseline,
+                edge_pruned_indices=empty_pruned,
+                ownership_indices=extra,
+                contour_prune_indices=contour_pruned,
+            )
+            params["post_processing"]["ownership"] = ownership_info
+            params["post_processing"]["contour_prune"] = contour_info
+            params["post_processing"]["edge_pruned_audit"] = edge_pruned_audit
+            final_count = int(len(baseline))
+
+        params["config"] = asdict(state.session.config)
+        params["post_processing"]["boundary_compression"] = {
+            "applied": False,
+            "reason": "Removed interactively",
+        }
+        params["post_processing"]["last_interactive_action"] = "remove_abr"
+        params["post_processing"]["revision_id"] = staging_dir.name
+        params["final_gaussians"] = final_count
+        params["current_stage"] = (
+            "fine" if state.supports_voting_update else "coarse"
+        )
+        _save_result_params(state, params, target_dir=staging_dir)
+        publish_result_version(
+            state.session.output_dir,
+            staging_dir,
+            metadata={"action": "remove_abr", "revision_id": staging_dir.name},
+        )
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
     return {
         "seg_path": str(segment_path),
+        "background_path": background_path,
+        "active_dir": str(staging_dir),
         "preview_images": [],
-        "final_gaussians": int(params["final_gaussians"]),
+        "final_gaussians": final_count,
         "params": params,
         "current_stage": params["current_stage"],
     }
@@ -2018,17 +2412,18 @@ def run_arbitrary_view_pipeline(
     config: ArbitraryViewConfig,
     output_dir: str | Path,
     *,
-    prepared_preview=None,
-    dino_provider=None,
+    prepared_preview: Any = None,
+    dino_provider: Any = None,
     source_model: BorrowedGaussianModel | None = None,
 ) -> dict[str, Any]:
-    """Run query lifting and adaptive completion without training cameras."""
+    """Run the 6-stage arbitrary-view segmentation pipeline without training cameras."""
     query.validate()
     config.validate()
     if prepared_preview is not None:
         prepared_preview.require_match(ctx, query_camera, query, config)
     if config.use_dino_local_positive_gate:
         from seg_utils.dino_gate import validate_dino_model_path
+
         model_path = validate_dino_model_path(config.dino_model_path)
         config = replace(config, dino_model_path=str(model_path))
     if query.query_camera_id != query_camera.camera_id:
@@ -2036,6 +2431,7 @@ def run_arbitrary_view_pipeline(
 
     output_path = Path(output_dir)
     from seg_utils.experiment_run import validate_execution_directory
+
     validate_execution_directory(output_path, prepared_preview)
     require_sam_quality = bool(
         config.completion_views
@@ -2045,9 +2441,7 @@ def run_arbitrary_view_pipeline(
     validate_sam_service(
         config.api_url,
         required_capabilities=(
-            ("frame_quality.predicted_iou",)
-            if require_sam_quality
-            else ()
+            ("frame_quality.predicted_iou",) if require_sam_quality else ()
         ),
     )
     output_path.mkdir(parents=True, exist_ok=True)
@@ -2071,6 +2465,7 @@ def run_arbitrary_view_pipeline(
         initial = copy_preview_query(prepared_preview, output_path)
         view_plan = prepared_preview.plan
         session.object_support = initial["support"]
+
     full_ring = view_plan.model_up_axis is not None
     virtual_specs = list(view_plan.cameras)
     (output_path / "view_plan.json").write_text(
@@ -2082,17 +2477,33 @@ def run_arbitrary_view_pipeline(
     registry.save(output_path / CAMERAS_FILENAME)
 
     segment_path = output_path / SEGMENT_FILENAME
-    fine_path = None
+    fine_path: Optional[Path] = None
     completion_info: dict[str, Any]
     observed_specs = [query_camera]
-    votes_path: Optional[Path] = None
+    evidence_path: Optional[Path] = None
     stage_selections = None
+    ownership_views: tuple[ownership.OwnershipView, ...] = ()
+    kept_observations: list[Observation] = []
+    fit_observations: list[Observation] = []
+    curated_masks_by_id: dict[str, ThreeZoneMask] = {}
+    coarse_np = initial["coarse_indices"].detach().cpu().numpy().astype(np.int64)
 
     if virtual_specs:
         with GaussianModelScope(ctx.sh_degree, initial["coarse_path"]) as coarse:
             completion_dir = _create_stage_directory(output_path, "completion")
-            observed_specs, observed_cameras, observations, skipped_masks, sam_quality_by_frame = _run_completion(
-                session, initial, virtual_specs, completion_dir, full_ring, coarse.model
+            (
+                observed_specs,
+                observed_cameras,
+                observations,
+                skipped_masks,
+                sam_quality_by_frame,
+            ) = _run_completion(
+                session,
+                initial,
+                virtual_specs,
+                completion_dir,
+                full_ring,
+                coarse.model,
             )
             observations, quality_records = _filter_observation_quality(
                 observations=observations,
@@ -2103,6 +2514,85 @@ def run_arbitrary_view_pipeline(
                 require_predicted_iou=require_sam_quality,
                 support_xyz=initial["support_xyz"],
             )
+
+            # Stage 3a: DINO Three-Zone Masks.
+            masks_by_id, dino_masks, exempt_masks, dino_info = (
+                _prepare_dino_three_zone_masks(
+                    session, initial, observations, completion_dir
+                )
+            )
+            if config.use_dino_local_positive_gate:
+                dino_directory = completion_dir / "dino_local_positive"
+                (dino_directory / "quality.json").write_text(
+                    json.dumps(dino_info, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                by_camera = {
+                    item["camera_id"]: item for item in dino_info.get("views", [])
+                }
+                for record in quality_records:
+                    record["dino_local_foreground"] = by_camera.get(
+                        record["camera_id"], {"status": "not_filtered"}
+                    )
+
+            # Stage 2b: Artifact & Directional View Curation.
+            needs_curation_model = (
+                config.use_view_curation and (not full_ring) and len(observations) > 1
+            )
+            with (
+                _source_model_scope(ctx, source_model)
+                if needs_curation_model
+                else nullcontext(None)
+            ) as source_scope:
+                (
+                    kept_observations,
+                    curated_masks_by_id,
+                    fit_observations,
+                    curation_info,
+                ) = curate_completion_views(
+                    source_scope.model if source_scope is not None else None,
+                    coarse_np,
+                    observations,
+                    masks_by_id,
+                    view_plan.target,
+                    initial["support"],
+                    enabled=config.use_view_curation,
+                    is_six_face=not full_ring,
+                )
+
+            decomp = curation_info.pop("decomposition_points", {})
+            query_dir = output_path / "query"
+            if "core_xyz" in decomp and len(decomp["core_xyz"]):
+                np.savez_compressed(
+                    query_dir / "core_points.npz", xyz=decomp["core_xyz"]
+                )
+            if "tail_art_xyz" in decomp and len(decomp["tail_art_xyz"]):
+                np.savez_compressed(
+                    query_dir / "artifact_points.npz", xyz=decomp["tail_art_xyz"]
+                )
+
+            diag_by_cam = curation_info.get("diagnostics_by_camera", {})
+            curation_reasons = curation_info.get("rejection_reasons_by_camera", {})
+            dropped_set = set(curation_info.get("dropped_views", []))
+            fit_set = set(curation_info.get("fit_camera_ids", []))
+            observed_ids = {obs.camera_id for obs in observations}
+            for record in quality_records:
+                cam_id = record["camera_id"]
+                if cam_id in diag_by_cam or cam_id in observed_ids:
+                    record["view_curation"] = dict(
+                        diag_by_cam.get(cam_id, {}),
+                        curation_dropped=(cam_id in dropped_set),
+                        selected_for_fit=(cam_id in fit_set),
+                    )
+                if cam_id in dropped_set:
+                    record["accepted"] = False
+                    record["evidence_state"] = "invalid"
+                    for reason in curation_reasons.get(
+                        cam_id, ["artifact_or_bottom_view_curated"]
+                    ):
+                        if reason not in record["rejection_reasons"]:
+                            record["rejection_reasons"].append(reason)
+
             (completion_dir / "mask_quality.json").write_text(
                 json.dumps(quality_records, indent=2, ensure_ascii=False),
                 encoding="utf-8",
@@ -2113,101 +2603,90 @@ def run_arbitrary_view_pipeline(
                 if not record["accepted"]
             ]
 
-            background_info = None
-            background_veto = None
-            evidence_profile = COARSE_EVIDENCE_PROFILE
-            if config.use_full_scene_background_veto:
-                background_veto, background_info = _run_building_background_evidence(
-                    session, initial, virtual_specs, view_plan.target, full_ring, require_sam_quality,
-                    source_model=source_model,
-                )
-                evidence_profile = BUILDING_EVIDENCE_PROFILE
+            from seg_utils.result_diagnostics import load_records
 
-            dino_masks, dino_info = _prepare_dino_positive_masks(
-                session, initial, observations, completion_dir,
+            full_records = load_records(output_path, "completion")
+            ownership_views = ownership.build_ownership_views(
+                initial["query_observation"],
+                kept_observations,
+                dino_masks,
+                full_records,
+                view_plan.target,
             )
-            raw_evidence, gated_evidence = {}, {}
-            # Supplementary masks and visibility votes describe the same coarse model.
-            vote_matrix = _project_gaussian_votes(
-                coarse.model.get_xyz, observations, gaussians=coarse.model,
-                evidence_collector=raw_evidence,
-            )
-            if config.use_rendered_query_votes:
-                query_column = next(
-                    index for index, item in enumerate(observations)
-                    if item.camera_id == query_camera.camera_id
-                )
-                vote_matrix[:, query_column] = initial["query_votes"].to(vote_matrix.device)
-            if config.use_full_scene_background_veto:
-                # Unknown rows stay excluded at every cached voting threshold.
-                vote_matrix[background_veto.to(vote_matrix.device)] = -1
-            dino_downgrades = _limit_dino_positive_votes(
-                vote_matrix, observations, coarse.model, dino_masks, dino_info,
-                evidence_collector=gated_evidence,
-            )
-            if config.use_dino_local_positive_gate:
-                dino_directory = completion_dir / "dino_local_positive"
-                np.savez_compressed(dino_directory / 'downgraded_votes.npz', **dino_downgrades,
-                                    camera_ids=np.asarray([item.camera_id for item in observations]),
-                                    source_global_indices=initial['coarse_indices'].cpu().numpy())
-                (dino_directory / "quality.json").write_text(
-                    json.dumps(dino_info, indent=2, ensure_ascii=False), encoding="utf-8",
-                )
-                by_camera = {item["camera_id"]: item for item in dino_info["views"]}
-                for record in quality_records:
-                    record["dino_local_foreground"] = by_camera.get(
-                        record["camera_id"], {"status": "not_filtered"},
-                    )
-                (completion_dir / "mask_quality.json").write_text(
-                    json.dumps(quality_records, indent=2, ensure_ascii=False), encoding="utf-8",
-                )
+
+            # Stage 3b: Negative-Exempt Continuous Contribution Voting (F0).
             evidence = _continuous_evidence(
-                session, initial["coarse_path"], initial["coarse_indices"].cpu().numpy(),
-                observations, coarse.model, dino_masks, raw=raw_evidence, gated=gated_evidence,
-                require_full_query=config.voting_method == "continuous",
+                session,
+                initial["coarse_path"],
+                coarse_np,
+                kept_observations,
+                coarse.model,
+                dino_masks,
+                masks_by_id=curated_masks_by_id,
+                exempt_masks=exempt_masks,
+                require_full_query=True,
                 source_model=source_model,
             )
-            del raw_evidence, gated_evidence
-            filter_removed = (background_veto.cpu().numpy() if background_veto is not None
-                              else np.zeros(len(initial["coarse_indices"]), dtype=bool))
-            continuous = None
-            voting_indices = _select_vote_indices(vote_matrix, config.voting_threshold)
-            if config.voting_method == "continuous":
-                continuous = _continuous_selection(evidence, observations, filter_removed, config.voting_threshold)
-                voting_indices = torch.from_numpy(continuous.indices).to(vote_matrix.device)
+            evidence_path = output_path / continuous_voting.EVIDENCE_FILENAME
+            continuous = _continuous_selection(
+                evidence, kept_observations, config.voting_threshold
+            )
             del evidence
-            fine_indices, geometric_filter = _select_result_indices(
-                vote_matrix, coarse.model, observations, view_plan.target, config,
-                apply_connectivity=config.use_3d_connectivity, trusted_support=initial["support"],
-                voting_indices=voting_indices,
-            )
-            votes_path = output_path / VOTES_FILENAME
-            _save_vote_cache(
-                votes_path,
-                vote_matrix,
-                initial["coarse_indices"],
-                observations,
-                render_domain="coarse",
-                evidence_profile=evidence_profile,
-                dino_gate_signature=_dino_gate_cache_signature(config),
-                use_rendered_query_votes=config.use_rendered_query_votes,
-            )
+            voting_pool_indices = continuous.indices
+            if voting_pool_indices.size == 0:
+                raise ValueError("Multi-view voting selected no Gaussian candidates")
+
+            # Stage 4: Upstream Hidden-BG & Multi-View Visual-Hull Filter (F0 -> F1).
+            if config.use_hidden_bg_filter and len(fit_observations) > 1:
+                with _source_model_scope(ctx, source_model) as source_scope:
+                    (
+                        baseline_pool_indices,
+                        baseline_global_indices,
+                        hidden_bg_info,
+                    ) = filter_hidden_background(
+                        source_scope.model,
+                        coarse.model,
+                        voting_pool_indices,
+                        coarse_np[voting_pool_indices],
+                        fit_observations,
+                        query_camera.camera_id,
+                        curated_masks_by_id,
+                        float(initial["support"].radius),
+                    )
+            else:
+                baseline_pool_indices = voting_pool_indices
+                baseline_global_indices = coarse_np[voting_pool_indices]
+                hidden_bg_info = {
+                    "enabled": False,
+                    "initial": int(len(voting_pool_indices)),
+                    "kept": int(len(voting_pool_indices)),
+                    "removed": 0,
+                }
+
             fine_path = output_path / FINE_FILENAME
-            save_gs(coarse.model, fine_indices, str(fine_path))
+            fine_indices_t = torch.from_numpy(
+                baseline_pool_indices.astype(np.int64, copy=False)
+            ).to(coarse.model.get_xyz.device)
+            save_gs(coarse.model, fine_indices_t, str(fine_path))
             shutil.copy2(fine_path, segment_path)
-            global_indices = initial["coarse_indices"][fine_indices]
-            final_count = int(fine_indices.numel())
+            final_global_indices = baseline_global_indices.copy()
+            final_count = int(len(final_global_indices))
+
             from seg_utils.result_diagnostics import stage_decisions
+
             stage_selections = stage_decisions(
-                vote_matrix, voting_indices,
-                filter_removed, connectivity_applied=config.use_3d_connectivity,
-                has_evidence=None if continuous is None else continuous.has_evidence,
+                len(coarse_np),
+                voting_pool_indices,
+                continuous.has_evidence,
+                hidden_bg_kept_pool_indices=baseline_pool_indices,
+                hidden_bg_applied=config.use_hidden_bg_filter,
             )
-            if continuous is not None:
-                stage_selections.update(continuous_score=continuous.score,
-                                        positive_mass=continuous.positive_mass,
-                                        negative_mass=continuous.negative_mass)
-            del vote_matrix
+            stage_selections.update(
+                continuous_score=continuous.score,
+                positive_mass=continuous.positive_mass,
+                negative_mass=continuous.negative_mass,
+            )
+
         completion_info = {
             "strategy": view_plan.strategy,
             "requested_strategy": config.completion_strategy,
@@ -2216,27 +2695,36 @@ def run_arbitrary_view_pipeline(
             "sam_branches": 2 if full_ring else 1,
             "requested_virtual_views": len(virtual_specs),
             "rendered_views": len(observed_specs),
-            "valid_masks": len(observations),
-            "positive_only_masks": sum(item.vote_mode == "rendered_positive_only" for item in observations),
-            "vote_model": evidence_profile,
-            "voting_method": config.voting_method,
+            "valid_masks": len(kept_observations),
+            "positive_only_masks": sum(
+                item.vote_mode == "rendered_positive_only"
+                for item in kept_observations
+            ),
+            "view_curation": curation_info,
             "continuous_evidence_cache": continuous_voting.EVIDENCE_FILENAME,
-            "query_vote_mode": "rendered_full_scene" if (config.use_rendered_query_votes or config.voting_method == "continuous") else "query_anchor",
-            "background_evidence": background_info,
+            "query_vote_mode": "rendered_full_scene",
             "dino_local_positive_gate": dino_info,
             "skipped_mask_indices": skipped_masks,
             "quality_rejected_mask_indices": rejected_quality_frames,
             "voting_threshold": config.voting_threshold,
-            "geometric_filter": geometric_filter,
-            "vote_cache": VOTES_FILENAME,
+            "voting_candidates": int(len(voting_pool_indices)),
+            "hidden_bg_filter": hidden_bg_info,
             "view_plan": view_plan.to_dict(),
             "output": FINE_FILENAME,
         }
         current_stage = "fine"
     else:
         shutil.copy2(initial["coarse_path"], segment_path)
-        global_indices = initial["coarse_indices"]
-        final_count = int(global_indices.numel())
+        baseline_global_indices = coarse_np.copy()
+        final_global_indices = coarse_np.copy()
+        final_count = int(len(final_global_indices))
+        kept_observations = [initial["query_observation"]]
+        fit_observations = [initial["query_observation"]]
+        curated_masks_by_id = {
+            query_camera.camera_id: build_three_zone_mask(
+                initial["query_observation"].mask, allows_negative=True
+            )
+        }
         completion_info = {
             "strategy": "query_only",
             "requested_virtual_views": 0,
@@ -2245,56 +2733,97 @@ def run_arbitrary_view_pipeline(
             "skipped_mask_indices": [],
             "quality_rejected_mask_indices": [],
             "voting_threshold": None,
-            "geometric_filter": {
-                "strategy": "disabled_for_query_only",
-            },
-            "vote_cache": None,
+            "hidden_bg_filter": {"strategy": "disabled_for_query_only"},
             "view_plan": view_plan.to_dict(),
             "output": None,
         }
         current_stage = "coarse"
 
+    # Persist initial selection.npz before Stage 5 so _apply_boundary_refinement can read it.
+    from seg_utils.result_diagnostics import save_selection
+
+    save_selection(
+        output_path,
+        _original_ply_path(ctx),
+        coarse_np,
+        final_global_indices,
+        baseline_indices=baseline_global_indices,
+        edge_pruned_indices=np.empty(0, dtype=np.int64),
+        stages=stage_selections,
+    )
+
     boundary_info: dict[str, Any] = {
         "applied": False,
-        "reason": "Available through the interactive Apply / update ABR action",
+        "reason": "Available through the interactive Apply / update refinement action",
     }
+    edge_pruned_indices = np.empty(0, dtype=np.int64)
 
     if config.auto_boundary_refinement:
-        boundary_info = _apply_boundary_refinement(
-            session, fine_path or initial["coarse_path"],
-            observations if virtual_specs else [initial["query_observation"]],
+        kept_after_edge, pruned_after_edge, boundary_info = (
+            _apply_boundary_refinement(
+                session,
+                fine_path or initial["coarse_path"],
+                fit_observations,
+                source_model=source_model,
+                coarse_path=initial["coarse_path"],
+                masks_by_id=curated_masks_by_id,
+            )
         )
+        if kept_after_edge is not None:
+            final_global_indices = kept_after_edge
+            edge_pruned_indices = pruned_after_edge
+            final_count = int(len(final_global_indices))
         current_stage = "compression"
 
     postprocess_state = ArbitraryPostprocessState(
         session=session,
-        observations=tuple(
-            observations
-            if virtual_specs
-            else [initial["query_observation"]]
-        ),
+        observations=tuple(kept_observations),
+        fit_observations=tuple(fit_observations),
         vote_source_path=initial["coarse_path"],
         baseline_path=fine_path or initial["coarse_path"],
         planning_target=tuple(float(value) for value in view_plan.target),
-        votes_path=votes_path,
+        evidence_path=evidence_path,
+        votes_path=evidence_path,
+        ownership_views=ownership_views,
     )
     if virtual_specs:
         observed_cameras.clear()
-        observations.clear()
     _release_cuda()
 
-    background_path = None
-    if config.save_background:
-        background_path = output_path / BACKGROUND_FILENAME
-        with _source_model_scope(ctx, source_model) as source:
-            save_background_gs(source.model, global_indices, str(background_path))
-
-    previews = _render_final_previews(
-        session, segment_path, observed_specs
+    # Stage 6: Exposure Cleanup (Ownership) -> Inpaint Contour Prune -> background export.
+    (
+        extra,
+        ownership_info,
+        contour_pruned,
+        contour_info,
+        edge_pruned_audit,
+        background_path,
+    ) = _run_background_cleanup_stages(
+        session,
+        coarse_np,
+        final_global_indices,
+        edge_pruned_indices,
+        ownership_views,
+        fit_observations,
+        view_plan.target,
+        source_model,
+        cache=postprocess_state.ownership_cache,
+        virtual_specs_present=bool(virtual_specs),
     )
-    from seg_utils.result_diagnostics import save_selection
-    save_selection(output_path, _original_ply_path(ctx), initial['coarse_indices'], global_indices,
-                   stages=stage_selections)
+    previews = _render_final_previews(session, segment_path, observed_specs)
+
+    save_selection(
+        output_path,
+        _original_ply_path(ctx),
+        coarse_np,
+        final_global_indices,
+        baseline_indices=baseline_global_indices,
+        edge_pruned_indices=edge_pruned_indices,
+        stages=stage_selections,
+        ownership_indices=extra,
+        contour_prune_indices=contour_pruned,
+    )
+
     params = {
         "mode": "arbitrary_view",
         "model_path": ctx.model_path,
@@ -2310,19 +2839,22 @@ def run_arbitrary_view_pipeline(
         },
         "config": asdict(config),
         "render_background_rgb": ctx.background.detach().cpu().tolist(),
-        "planning_preview": prepared_preview.snapshot() if prepared_preview is not None else None,
+        "planning_preview": (
+            prepared_preview.snapshot() if prepared_preview is not None else None
+        ),
         "object_support": initial["support"].to_dict(),
         "query_ray_profile": initial["ray_profile"].to_dict(),
         "initial_segmentation": {
-            "foreground_gaussians": int(
-                initial["coarse_indices"].numel()
-            ),
+            "foreground_gaussians": int(len(coarse_np)),
             "support_seed_gaussians": initial["support_seed_count"],
             "output": COARSE_FILENAME,
         },
         "view_completion": completion_info,
         "post_processing": {
             "boundary_compression": boundary_info,
+            "ownership": ownership_info,
+            "contour_prune": contour_info,
+            "edge_pruned_audit": edge_pruned_audit,
         },
         "final_gaussians": final_count,
         "current_stage": current_stage,
@@ -2341,9 +2873,7 @@ def run_arbitrary_view_pipeline(
             if boundary_info["applied"]
             else None
         ),
-        "background_path": (
-            str(background_path) if background_path else None
-        ),
+        "background_path": background_path,
         "preview_images": previews,
         "object_support": initial["support"],
         "camera_registry": registry,

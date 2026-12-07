@@ -16,7 +16,14 @@ python -m pip install torch==2.7.0 torchvision==0.22.0 torchaudio==2.7.0 \
   --index-url https://download.pytorch.org/whl/cu118
 ```
 
-Use the VCAR environment for the commands below.
+Use the VCAR environment for the commands below. On the GPU host, make sure the CUDA toolkit used to compile extensions matches the PyTorch CUDA build (11.8 for the commands above). The NVIDIA driver alone does not provide the compiler.
+
+```bash
+nvcc --version
+python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
+```
+
+If the toolkit is installed outside the default location, set `CUDA_HOME` to its installation directory and add `$CUDA_HOME/bin` to `PATH` before building or running gsplat. On first use gsplat may compile its extension for your GPU.
 
 ## SAM3 and Gaussian Splatting
 
@@ -72,4 +79,15 @@ modelscope download --model facebook/dinov3-vitl16-pretrain-lvd1689m \
   --local_dir ./checkpoints/dinov3-vitl16-pretrain-lvd1689m
 ```
 
-The interactive viewer enables DINO local foreground checking by default. Pass this directory with `--dino-model-path` (or set `VCAR_DINOV3_MODEL_PATH`), or turn the option off in the interface if you do not need it.
+The viewer looks for the checkpoint in the download directory above by default. To use another location, pass the directory with `--dino-model-path` (or set `VCAR_DINOV3_MODEL_PATH`), or turn off **DINO foreground check** in the interface.
+
+
+## Verify the installation
+
+From the repository root, run the import and CLI checks first. Then start the two services using the quick start in the README.
+
+```bash
+export PYTHONPATH="$PWD:$PWD/gaussiansplatting${PYTHONPATH:+:$PYTHONPATH}"
+python -c "import torch, gsplat, simple_knn, diff_gaussian_rasterization; print(torch.cuda.get_device_name(0))"
+python seg_interactive_viewer.py --help
+```

@@ -1,5 +1,7 @@
 import os
+from pathlib import Path
 import threading
+from typing import Iterable, Sequence
 from urllib.parse import urlparse
 
 import cv2
@@ -93,23 +95,117 @@ def get_combined_args(parser : ArgumentParser, model_path):
     return Namespace(**merged_dict)
 
 
-def save_gs(pc, indices_mask, save_path):
-    indices_mask = indices_mask.detach().cpu()
-    xyz = pc._xyz.detach().cpu()[indices_mask].numpy()
-    normals = np.zeros_like(xyz)
-    f_dc = pc._features_dc.detach().transpose(1, 2).flatten(start_dim=1).contiguous().cpu()[indices_mask].numpy()
-    f_rest = pc._features_rest.detach().transpose(1, 2).flatten(start_dim=1).contiguous().cpu()[indices_mask].numpy()
-    opacities = pc._opacity.detach().cpu()[indices_mask].numpy()
-    scale = pc._scaling.detach().cpu()[indices_mask].numpy()
-    rotation = pc._rotation.detach().cpu()[indices_mask].numpy()
+_DEFAULT_PLY_EXPORT_CHUNK_SIZE = 262144
 
-    dtype_full = [(attribute, 'f4') for attribute in pc.construct_list_of_attributes()]
 
-    elements = np.empty(xyz.shape[0], dtype=dtype_full)
-    attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation), axis=1)
-    elements[:] = list(map(tuple, attributes))
-    el = PlyElement.describe(elements, 'vertex')
-    PlyData([el]).write(save_path)
+def write_gaussian_ply(
+    save_path: str | os.PathLike[str],
+    attr_names: Sequence[str],
+    row_blocks: Iterable[np.ndarray],
+    total_rows: int,
+) -> Path:
+    """Write vertex attributes as a binary little-endian float32 PLY file."""
+    path = Path(save_path)
+    if path.parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    header_lines = [
+        "ply",
+        "format binary_little_endian 1.0",
+        f"element vertex {int(total_rows)}",
+        *[f"property float {name}" for name in attr_names],
+        "end_header",
+    ]
+    header_bytes = ("\n".join(header_lines) + "\n").encode("ascii")
+    expected_cols = len(attr_names)
+    written_rows = 0
+    with open(path, "wb", buffering=8 * 1024 * 1024) as handle:
+        handle.write(header_bytes)
+        for block in row_blocks:
+            arr = np.asarray(block, dtype="<f4")
+            if arr.size == 0:
+                continue
+            if arr.ndim != 2 or arr.shape[1] != expected_cols:
+                raise ValueError(
+                    f"Expected block shape (N, {expected_cols}), got {arr.shape}"
+                )
+            arr = np.ascontiguousarray(arr, dtype="<f4")
+            handle.write(arr)
+            written_rows += int(arr.shape[0])
+    if written_rows != int(total_rows):
+        raise ValueError(
+            f"Expected {int(total_rows)} PLY vertices, wrote {written_rows}"
+        )
+    return path
+
+
+def _normalize_selection_indices(indices_mask, device: torch.device) -> torch.Tensor:
+    """Convert boolean masks or integer indices into a 1D long tensor on device."""
+    if isinstance(indices_mask, torch.Tensor):
+        if indices_mask.dtype == torch.bool:
+            return torch.nonzero(
+                indices_mask.to(device=device).reshape(-1), as_tuple=False
+            ).squeeze(-1)
+        return indices_mask.to(device=device, dtype=torch.long).reshape(-1)
+    arr = np.asarray(indices_mask)
+    if arr.dtype == np.bool_:
+        return torch.as_tensor(
+            np.flatnonzero(arr.reshape(-1)), dtype=torch.long, device=device
+        )
+    return torch.as_tensor(arr.reshape(-1), dtype=torch.long, device=device)
+
+
+def _iter_gaussian_attribute_blocks(
+    pc,
+    indices_t: torch.Tensor,
+    chunk_size: int,
+):
+    xyz_t = pc._xyz.detach()
+    f_dc_t = pc._features_dc.detach()
+    f_rest_t = pc._features_rest.detach()
+    opacity_t = pc._opacity.detach()
+    scaling_t = pc._scaling.detach()
+    rotation_t = pc._rotation.detach()
+    total_rows = int(indices_t.numel())
+    for start in range(0, total_rows, chunk_size):
+        chunk_idx = indices_t[start : start + chunk_size]
+        xyz = xyz_t[chunk_idx].cpu().numpy()
+        normals = np.zeros_like(xyz)
+        f_dc = (
+            f_dc_t[chunk_idx]
+            .transpose(1, 2)
+            .flatten(start_dim=1)
+            .contiguous()
+            .cpu()
+            .numpy()
+        )
+        f_rest = (
+            f_rest_t[chunk_idx]
+            .transpose(1, 2)
+            .flatten(start_dim=1)
+            .contiguous()
+            .cpu()
+            .numpy()
+        )
+        opacities = opacity_t[chunk_idx].cpu().numpy()
+        scale = scaling_t[chunk_idx].cpu().numpy()
+        rotation = rotation_t[chunk_idx].cpu().numpy()
+        yield np.concatenate(
+            (xyz, normals, f_dc, f_rest, opacities, scale, rotation), axis=1
+        )
+
+
+def save_gs(pc, indices_mask, save_path, chunk_size: int = _DEFAULT_PLY_EXPORT_CHUNK_SIZE):
+    src_device = pc._xyz.device
+    indices_t = _normalize_selection_indices(indices_mask, src_device)
+    total_rows = int(indices_t.numel())
+    step = max(int(chunk_size), 1)
+    attr_names = list(pc.construct_list_of_attributes())
+    write_gaussian_ply(
+        save_path,
+        attr_names,
+        _iter_gaussian_attribute_blocks(pc, indices_t, step),
+        total_rows,
+    )
 
 
 def save_background_gs(pc, foreground_indices_mask, save_path):

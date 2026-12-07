@@ -10,6 +10,8 @@
 
 ## 更新
 
+> **[2026-12-07] 任意视角分割与移除升级**：升级六阶段任意视角分割与目标移除流程，通用预设默认采样视角精简至 26 帧，新增伪影感知视角筛查、DINO 三区门控、隐藏背景剥离、前景边界自动精修以及移除后的两阶段背景残影清理，可更精准、快速地分别导出前景物体与清理后的背景场景。欢迎[体验交互界面](#任意视角交互分割)
+
 > **[2026-11-05] 交互分割扩展**：基于 VCAR 的思想，我们进一步开发了支持任意视角的交互版本。直接加载 3DGS PLY，选择视角、标注目标，即可提取对应的三维高斯。欢迎[体验交互界面](#任意视角交互分割)，并通过 [GitHub Issues](https://github.com/DDKK0526/VCAR/issues) 反馈使用情况
 
 ## 项目介绍
@@ -22,7 +24,7 @@ VCAR 利用视图完整性与轴向边界细化，对已训练的 3D Gaussian Sp
 - 自动规划相机，结合多视图掩码筛查与连续证据投票完成分割
 - 独立调整结果，查看三维阶段集合、逐帧掩码和空间规划
 
-扩展版本加入了原论文之外的规划和聚合策略。其中，可选的 DINO 筛查会冻结骨干网络，并针对当前 Query 拟合小型线性分类头，因此开启该选项后的流程并非完全免训练，但不会重新训练 3DGS 场景
+交互扩展中有两步可以使用优化。启用 DINO 筛查时，会固定特征网络，只针对当前物体拟合一个小型分类器。启用前景边界精修时，还会局部调整边界高斯的尺度和不透明度。
 
 ## 目录
 
@@ -51,18 +53,17 @@ python sam3_segment_api.py
 
 ```bash
 python seg_interactive_viewer.py \
-  --ply-path /path/to/point_cloud.ply \
-  --dino-model-path ./checkpoints/dinov3-vitl16-pretrain-lvd1689m
+  --ply-path /path/to/point_cloud.ply
 ```
 
-DINO 本地前景检查默认开启。若尚未下载权重，请传入上面的检查点目录（或设置 `VCAR_DINOV3_MODEL_PATH`），或在界面中关闭 **DINO local foreground check**；其余流程不依赖 DINO
+DINO 前景检查默认开启，程序默认从 `./checkpoints/dinov3-vitl16-pretrain-lvd1689m` 加载权重。若权重位于其他目录，可通过 `--dino-model-path`（或环境变量 `VCAR_DINOV3_MODEL_PATH`）指定；若不需要 DINO，可在界面中关闭 **DINO foreground check**，其余流程不依赖 DINO
 
 打开 **[http://localhost:8080](http://localhost:8080)**，选择视角、标注目标并运行分割
 
-提供两种分割预设：
+提供两种分割预设（以下视角数均包含 Query）：
 
-- **General (six-face)**：适用于桌面物品、雕像等一般物体，采用六面采样，默认32帧，不启用完整场景背景否决
-- **Large building (rendered evidence)**：适用于建筑、体育馆等大物体，采用共25帧的双半环采样，并启用完整场景背景核查；Query 方向不适合时自动回退到六面采样
+- **General (six-face)**：适用于家具、桌面物品、雕像等一般物体，采用六面采样（默认 26 帧），执行伪影感知视角筛查并默认开启前景边界自动精修
+- **Large building (ring & contour prune)**：适用于建筑、体育馆等大物体，采用共 25 帧的双半环采样；Query 方向不适合时自动回退到同帧数的六面采样，默认关闭前景边界自动精修
 
 设置 **Map up axis**，使用 **WASD/QE** 和鼠标浏览，点击 **Freeze View** 后添加点或框标注（按住 **Shift** 画框），确认绿色 Query 掩码，选择预设并点击 **Segment**。也支持文本提示，但不能与点／框混用
 
@@ -71,38 +72,27 @@ DINO 本地前景检查默认开启。若尚未下载权重，请传入上面的
 
 下表默认值对应新会话，帧数包含 Query，空间长度使用输入模型的坐标单位
 
-| 参数 | 默认值 | 含义 |
-|---|---|---|
-| **Enable completion** | 开 | 启用多视图补全；General 关闭后仅执行 Query 分割 |
-| **Six-face SAM frames (including query)** | 32 | 总采样帧数，Building 固定为25帧 |
-| **SAM predicted-IoU threshold** | 0.5 | 补充视图掩码参与分割所需的最低 SAM 质量分数 |
-| **DINO local foreground check** | 开 | 使用冻结 DINO 特征和 Query 专属分类头检查补充视图前景，撤回不通过的正证据 |
-| **DINO foreground threshold** | 0.5 | DINO 保留前景证据的分数阈值 |
-| **Rendered Query votes (three-state)** | General 关；Building 开 | 在三值投票中启用渲染 Query 证据；连续投票始终使用该证据 |
-| **Multi-view background veto** | General 关；Building 开 | 通过额外的完整场景渲染和 SAM 掩码否决背景候选 |
-| **Depth mask weight α** | 0.75 | 深度带估计中掩码与前景点邻域的贡献权重分别为 α、1−α；无有效点证据时实际 α 为1 |
-| **Support R coverage (%)** | 90 | 定义支持半径 R 的距离分位数，按掩码贡献加权 |
-| **Camera planning center** | T | C 为估计支持中心，T 为深度调整中心，与半径选择独立 |
-| **Camera planning radius** | r | R 为支持半径，r 为投影调整半径；表示规划尺度，不是相机轨道半径 |
-| **Projection scale k** | 0.75 | 计算 r 时使用的掩码投影范围系数 |
-| **Center depth scale β** | 0.35 | 通过 βr 设置相对前表面的中心深度先验 |
-| **Deeper-peak guard** | 开 | 利用检测到的更深密度峰限制中心深度 |
-| **Voting method** | Continuous evidence | 连续贡献聚合或离散三值投票 |
-| **Foreground contribution share** / **Multi-view voting threshold** | 0.7 | 保留候选所需的前景占比；Building 的三值默认阈值为1.0 |
-| **Enable 3D connectivity** | 开 | 保留 Voting: Saved 中与强证据核心连通的候选，不包含 Unknown |
-| **Core minimum positive views** | 4 | 核心候选所需的最少离散正票视图数 |
-| **Core minimum view separation (deg)** | 45° | 核心候选至少一对正票视图所需的夹角；最少视图数为1时不要求夹角 |
-| **Connectivity radius / Gaussian scale** | 1.2 | 核心高斯最大尺度的75%分位值所乘的连接距离系数 |
-| **ABR minimum compression** | 0.2 | 压缩后轴尺度相对原尺度的最小保留比例 |
-| **ABR overflow tolerance** | 0.2 | 执行边界压缩所需的越界视图比例阈值 |
-| **Apply ABR after segmentation** | 关 | 分割完成后自动执行 ABR |
-| **Save background model** | 关 | 导出 `background.ply`，界面查看 Final Background 不需要开启 |
+| 界面控件 | 默认值 | 用途 |
+| --- | --- | --- |
+| **Enable multi-view completion** | 开 | 从其他方向补充观察目标。使用通用预设时，关闭后可只用参考视角分割。 |
+| **SAM predicted-IoU threshold** | 0.50 | 补充视角的掩码需要达到这一 SAM 质量分数，才能参与后续分割。 |
+| **DINO foreground check** | 开 | 用参考视角学到的前景特征检查其他视角的 SAM 掩码。各像素可以提供前景证据、提供背景证据或弃权。 |
+| **DINO positive threshold** / **DINO negative-exempt threshold** | 0.50 / 0.85 | 掩码内的像素，DINO 分数高于 0.50 才确认为前景。掩码外的像素，如果分数达到 0.85，则免投背景票。 |
+| **Foreground contribution threshold** | 0.70 | 对每个高斯汇总前景和背景证据。当前景贡献占两者之和的比例达到阈值时，该高斯进入初始前景。 |
+| **Strip hidden & overflowing background** | 开 | 检查高斯是否藏在可见表面之下，或在多个无遮挡视角中投影越出目标轮廓。如果符合其中一种情况，就从初始前景中剔除。 |
+| **Run edge refinement automatically** / **Joint fine-tune steps** | 通用开、建筑关 / 40 步 | 先沿高斯主轴压缩越界部分，再微调边界高斯的尺度和不透明度。步数设为 0 时只执行前一步。 |
+| **Minimum scale ratio** / **Overflow view tolerance** | 0.40 / 0.70 | 前者规定沿主轴压缩后至少保留原尺度的多少。后者规定一个高斯在其可见视角中有多大比例出现越界时，才触发压缩。 |
+| **Enable exposure cleanup (Stage 1)** | 开 | 隐去前景后，检查新露出的高斯，把仍属于目标的部分从背景中移除。 |
+| **Enable inpaint contour prune (Stage 2)** / **Contour prune steps** | 开 / 160 步 | 继续检查移除位置周围的目标轮廓和接触阴影，清理仍留在场景里的高斯。 |
+| **Save background PLY** | 关 | 勾选后额外导出移除目标后的场景 `background.ply`。两种设置都可以在界面中预览背景。 |
 
-规划、补全、SAM 或 DINO 修改通过 **Rerun segmentation with current settings** 生效。**Update voting** 复用已保存证据并撤销连通／ABR；**Update connectivity** 使用最近确认的投票结果。ABR 使用独立的 **Apply / update ABR** 和 **Remove ABR** 按钮
+在 **Spatial support & cameras** 中，估计深度时掩码的默认权重为 0.75，确定目标支撑半径时取按贡献加权的 90% 分位数；相机规划默认使用经过深度校正的中心 **T** 和根据目标投影大小校正的半径 **r**。运行结束后，可在 **Analyze result** 中查看相机规划图。
 
 </details>
 
-在 **3D model** 中查看 **Final Foreground**、**Final Background** 和中间阶段集合。**Analyze result** 提供逐帧掩码与空间规划查看，也可输入历史实验目录。结果默认保存在输入 PLY 所在目录（可用 `--output-path` 指定），`segment.ply` 为最新前景，`planning/` 保存对应空间规划
+在 **3D model** 中查看 **Final Foreground**、**Final Background** 和中间阶段集合，点击 **Analyze result** 可逐视角检查掩码与空间规划。若修改预设、相机规划或 SAM/DINO 阈值，点击 **Rerun segmentation** 重新运行；若仅调整投票阈值，点击 **Update voting & hidden-BG filter**，需要时再点击 **Apply / update refinement** 精修边界；点击 **Update background cleanup** 可按当前前景重算背景残留清理
+
+结果默认保存在输入 PLY 所在目录（可用 `--output-path` 指定），包含前景模型 `segment.ply`、索引记录 `selection.npz` 以及可选的 `background.ply`；在界面中交互更新结果后，可按 `active_version.json` 的 `version` 字段读取对应子目录中的最新输出
 
 默认端口为 **8080**（Viser）、**8081**（逐帧分析）、**8082**（空间规划），分别通过 `--port`、`--analysis-port` 和 `--spatial-port` 修改；远程使用时需转发这三个端口
 

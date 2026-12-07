@@ -10,6 +10,8 @@
 
 ## News
 
+> [2026-12-07] **Arbitrary-view segmentation & removal update**: Upgraded the six-stage arbitrary-view segmentation and removal pipeline with a faster 26-view general preset, artifact-aware view curation, DINO three-zone gating, hidden-background stripping, automatic foreground edge refinement, and two-stage post-removal background remnant cleanup for exporting both the extracted object and cleaned scene. Try the updated [interactive interface](#interactive-segmentation)!
+
 > [2026-11-05] **Interactive segmentation**: Building on VCAR, we introduce an arbitrary-view interactive extension. Load only a 3DGS PLY, choose a view and annotate an object to extract its Gaussians. Welcome to try the [interactive interface](#interactive-segmentation) and share your feedback through [GitHub Issues](https://github.com/DDKK0526/VCAR/issues)!
 
 ## Overview
@@ -22,7 +24,7 @@ The interactive extension brings the same multi-view segmentation idea to freely
 - Automatic camera planning, multi-view mask screening and continuous evidence voting.
 - Independent result refinement and inspection of 3D stage selections, per-frame masks and spatial planning.
 
-The extension adds new planning and aggregation strategies beyond the original paper. Its optional DINO screening freezes the backbone and fits a small Query-specific linear classifier, so that option is not training-free. The 3DGS scene is not retrained.
+Two steps in the interactive extension can use optimization. DINO screening fits a small classifier on frozen features for the selected object. Foreground edge refinement adjusts the scales and opacities of Gaussians along its boundary.
 
 ## Contents
 
@@ -51,18 +53,17 @@ Start Viser in another terminal:
 
 ```bash
 python seg_interactive_viewer.py \
-  --ply-path /path/to/point_cloud.ply \
-  --dino-model-path ./checkpoints/dinov3-vitl16-pretrain-lvd1689m
+  --ply-path /path/to/point_cloud.ply
 ```
 
-The DINO local foreground check is enabled by default. If the checkpoint is not available, pass the directory above (or set `VCAR_DINOV3_MODEL_PATH`) or turn off **DINO local foreground check** in the interface; the remaining pipeline does not require DINO.
+DINO foreground checking is enabled by default and looks for weights in `./checkpoints/dinov3-vitl16-pretrain-lvd1689m`. To use another location, pass `--dino-model-path` (or set `VCAR_DINOV3_MODEL_PATH`), or turn off **DINO foreground check** in the interface; the remaining pipeline does not require DINO.
 
 Open **[http://localhost:8080](http://localhost:8080)** to choose a view, annotate the target and run segmentation.
 
-Two segmentation presets are available:
+Two segmentation presets are available (frame counts include Query):
 
-- **General (six-face)**: for general objects such as tabletop items and statues. Uses six-face sampling with 32 frames by default, without full-scene background veto.
-- **Large building (rendered evidence)**: for buildings and stadiums. Uses two half-rings with 25 frames and enables full-scene background checks; unsuitable Query directions automatically fall back to six-face sampling.
+- **General (six-face)**: for general objects such as furniture, tabletop items and statues. Uses six-face sampling with 26 frames by default, screens views for rendering artifacts, and automatically refines foreground edges.
+- **Large building (ring & contour prune)**: for buildings and stadiums. Uses two half-rings with 25 frames and falls back to six-face sampling with the same frame budget when Query directions are unsuitable; automatic foreground edge refinement is off by default.
 
 Set **Map up axis**, navigate with **WASD/QE** and mouse dragging, then click **Freeze View**. Add point or box prompts (hold **Shift** to draw a box), check the green Query mask, select a preset and click **Segment**. Text prompts are also supported separately from point/box prompts.
 
@@ -71,38 +72,27 @@ Set **Map up axis**, navigate with **WASD/QE** and mouse dragging, then click **
 
 Defaults below refer to a new session. Frame counts include Query; spatial lengths use the input model's coordinate units.
 
-| Parameter | Default | Meaning |
-|---|---|---|
-| **Enable completion** | On | Enables multi-view completion; General supports Query-only segmentation when off. |
-| **Six-face SAM frames (including query)** | 32 | Total sampling frames; Building fixes this to 25. |
-| **SAM predicted-IoU threshold** | 0.5 | Minimum SAM quality score for supplemental masks to participate. |
-| **DINO local foreground check** | On | Checks supplemental foreground with a Query-trained classifier on frozen DINO features; withdraws unsupported positive evidence. |
-| **DINO foreground threshold** | 0.5 | DINO score threshold for retaining foreground evidence. |
-| **Rendered Query votes (three-state)** | General off; Building on | Enables rendered Query evidence in three-state voting; continuous voting always uses it. |
-| **Multi-view background veto** | General off; Building on | Uses additional full-scene rendering and SAM masks to veto background candidates. |
-| **Depth mask weight α** | 0.75 | Depth-band evidence weights: α for the mask, 1−α for foreground-point neighborhoods; effective α is 1 without valid point evidence. |
-| **Support R coverage (%)** | 90 | Mask-contribution-weighted distance percentile defining support radius R. |
-| **Camera planning center** | T | C: estimated support center; T: depth-adjusted center. Independent of radius selection. |
-| **Camera planning radius** | r | R: support radius; r: projection-adjusted radius. A planning scale, not the camera orbit radius. |
-| **Projection scale k** | 0.75 | Projected mask extent multiplier used to derive r. |
-| **Center depth scale β** | 0.35 | Sets the center-depth prior relative to the front surface using βr. |
-| **Deeper-peak guard** | On | Limits center depth using a detected deeper density peak. |
-| **Voting method** | Continuous evidence | Continuous contribution aggregation or discrete three-state voting. |
-| **Foreground contribution share** / **Multi-view voting threshold** | 0.7 | Foreground share required for retention; Building's three-state default is 1.0. |
-| **Enable 3D connectivity** | On | Retains Voting: Saved candidates connected to a strong-evidence core; excludes Unknown. |
-| **Core minimum positive views** | 4 | Minimum discrete positive-view count for core candidates. |
-| **Core minimum view separation (deg)** | 45° | Minimum separation of at least one positive-view pair for a core candidate; unused when the minimum view count is 1. |
-| **Connectivity radius / Gaussian scale** | 1.2 | Connection-distance multiplier applied to the 75th percentile of core Gaussians' largest scales. |
-| **ABR minimum compression** | 0.2 | Minimum retained axis scale relative to its original value. |
-| **ABR overflow tolerance** | 0.2 | Overflowing-view fraction required before boundary compression. |
-| **Apply ABR after segmentation** | Off | Automatically applies ABR after segmentation. |
-| **Save background model** | Off | Exports `background.ply`; not required for viewing Final Background. |
+| Control | Default | What it changes |
+| --- | --- | --- |
+| **Enable multi-view completion** | On | Adds views around the target. In General, turn it off to segment from the Query alone. |
+| **SAM predicted-IoU threshold** | 0.50 | Minimum SAM quality score for a supplemental mask. |
+| **DINO foreground check** | On | Checks supplemental SAM masks with a classifier fitted to the Query. Pixels can contribute foreground evidence, contribute background evidence or abstain. |
+| **DINO positive threshold** / **DINO negative-exempt threshold** | 0.50 / 0.85 | Inside the SAM mask, a DINO score above 0.50 confirms foreground. Outside it, a score of at least 0.85 lets a pixel abstain from background voting. |
+| **Foreground contribution threshold** | 0.70 | Minimum foreground share of the combined foreground and background evidence for a Gaussian to enter the initial foreground. |
+| **Strip hidden & overflowing background** | On | Removes Gaussians from the foreground when they are buried under visible surfaces or project outside the target in multiple unobstructed views. |
+| **Run edge refinement automatically** / **Joint fine-tune steps** | General on, Building off / 40 | Applies axis-aware boundary compression, then adjusts boundary scales and opacities. Set the step count to 0 for compression alone. |
+| **Minimum scale ratio** / **Overflow view tolerance** | 0.40 / 0.70 | Sets the minimum scale retained during analytic compression and the fraction of visible views in which a Gaussian must overflow the mask to trigger compression. |
+| **Enable exposure cleanup (Stage 1)** | On | Hides the foreground and checks which newly visible Gaussians still belong to the object. |
+| **Enable inpaint contour prune (Stage 2)** / **Contour prune steps** | On / 160 | Checks for remaining object outlines and contact shadows when producing the scene with the object removed. |
+| **Save background PLY** | Off | Also writes the cleaned scene to `background.ply`. The background preview is available in either setting. |
 
-Use **Rerun segmentation with current settings** for changes to planning, completion, SAM or DINO. **Update voting** reuses saved evidence and resets connectivity/ABR; **Update connectivity** uses the last confirmed voting result. ABR has separate **Apply / update ABR** and **Remove ABR** buttons.
+Under **Spatial support & cameras**, the defaults use a mask weight of 0.75 for depth estimation, 90% weighted coverage for the support radius, and the depth-adjusted center **T** with the projection-adjusted radius **r**. **Analyze result** opens the saved camera plan.
 
 </details>
 
-Inspect **Final Foreground**, **Final Background** and intermediate selections under **3D model**. **Analyze result** opens per-frame masks and the saved spatial plan, and accepts earlier experiment directories. Results are saved beside the input PLY by default (`--output-path` overrides this); `segment.ply` is the latest foreground, and `planning/` contains its spatial plan.
+Inspect **Final Foreground**, **Final Background** and intermediate selections under **3D model**, and use **Analyze result** for per-frame masks and the saved spatial plan. Use **Rerun segmentation** for changes to the preset, camera planning or SAM/DINO thresholds. To adjust only the voting threshold, click **Update voting & hidden-BG filter**, then **Apply / update refinement** if desired. **Update background cleanup** reruns remnant removal for the current foreground.
+
+Results are saved beside the input PLY by default (`--output-path` overrides this), including `segment.ply`, `selection.npz` and optionally `background.ply`. After interactive edits, check the subdirectory named by the `version` field in `active_version.json` for the latest outputs.
 
 Default ports are **8080** (Viser), **8081** (analysis) and **8082** (spatial planning), configurable with `--port`, `--analysis-port` and `--spatial-port`. Forward all three for remote access.
 

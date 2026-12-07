@@ -1,4 +1,4 @@
-"""Viser controller for arbitrary-view 3DGS segmentation.
+"""Viser controller for 6-stage arbitrary-view 3DGS segmentation.
 
 By default, navigation combines Viser's browser-side WebGL Gaussian renderer
 with an authoritative server refinement: local splats remain fluid while the
@@ -13,7 +13,7 @@ Interaction:
     - Freeze View: capture the current camera for segmentation.
     - Click: add a point in the selected prompt mode.
     - Shift + drag: draw a box while the Box prompt mode is selected.
-    - After segmentation: freely explore or switch between both 3DGS models.
+    - After segmentation: freely explore or switch between all 3DGS stage models.
 """
 
 from __future__ import annotations
@@ -27,32 +27,31 @@ from typing import Any
 
 import cv2
 import numpy as np
-import viser
 import torch
+import viser
 
 from seg_utils.arbitrary_pipeline import (
     ArbitraryPostprocessState,
     apply_arbitrary_boundary_refinement,
     remove_arbitrary_boundary_refinement,
     run_arbitrary_view_pipeline,
+    update_arbitrary_ownership,
     update_arbitrary_voting_threshold,
-    update_arbitrary_connectivity,
 )
-from seg_utils.continuous_voting import METHOD_LABELS
 from seg_utils.camera_types import CameraSpec
-from seg_utils.viser_planning import PlanningPanel
-from seg_utils.viser_query import QueryPanel
-from seg_utils.viser_diagnostics import DiagnosticsPanel, SCENES
-from seg_utils.result_diagnostics import diagnostic_selection, DisplaySelection
 from seg_utils.dino_runtime import DinoModelProvider, format_dino_status
 from seg_utils.experiment_run import write_run_state
 from seg_utils.pipeline import SegmentationContext
+from seg_utils.result_diagnostics import DisplaySelection, diagnostic_selection
 from seg_utils.session import ArbitraryViewConfig, SegmentationQuery
 from seg_utils.viser_client import (
     UP_AXIS_CHOICES,
     create_vcar_viser_server,
     set_client_navigation_speeds,
 )
+from seg_utils.viser_diagnostics import DiagnosticsPanel, SCENES
+from seg_utils.viser_planning import PlanningPanel
+from seg_utils.viser_query import QueryPanel
 from seg_utils.viser_rendering import (
     BrowserSplatData,
     GaussianSceneRenderer,
@@ -109,8 +108,6 @@ class ClientSession:
     result_path: str | None = None
     postprocess_state: ArbitraryPostprocessState | None = None
     abr_applied: bool = False
-    voting_ui_method: str = "continuous"
-    voting_thresholds: dict[str, float] = field(default_factory=lambda: {"three_state": 0.7, "continuous": 0.7})
     active_scene: str = SCENE_ORIGINAL
     foreground_points: list[list[int]] = field(default_factory=list)
     background_points: list[list[int]] = field(default_factory=list)
@@ -143,7 +140,9 @@ class InteractiveSegmentationViewer:
         self.config = viewer_config or InteractiveViewerConfig()
         self.config.validate()
         self.renderer = GaussianSceneRenderer(ctx)
-        self.base_scene_transform = SceneTransform.from_bounds(self.renderer.bounds)
+        self.base_scene_transform = SceneTransform.from_bounds(
+            self.renderer.bounds
+        )
         self.sam_api_url = sam_api_url.rstrip("/")
         self.dino_model_path = dino_model_path
         self.dino_provider = DinoModelProvider()
@@ -154,7 +153,9 @@ class InteractiveSegmentationViewer:
         self._analysis_port = analysis_port
         self._spatial_port = spatial_port
         self.output_path = (
-            Path(output_path or Path(ctx.ply_path).parent).expanduser().resolve()
+            Path(output_path or Path(ctx.ply_path).parent)
+            .expanduser()
+            .resolve()
         )
         self.output_path.mkdir(parents=True, exist_ok=True)
         self.sessions: dict[int, ClientSession] = {}
@@ -165,8 +166,6 @@ class InteractiveSegmentationViewer:
             port=port,
             label="VCAR Interactive Viewer",
         )
-        # Navigation always lives in a fixed +Z-up Viewer world. The selected
-        # model axis is mapped into this world by each client's /vcar/map frame.
         self.server.scene.set_up_direction("+z")
         self.server.initial_camera.position = (2.5, 0.0, 0.8)
         self.server.initial_camera.look_at = (0.0, 0.0, 0.0)
@@ -185,20 +184,26 @@ class InteractiveSegmentationViewer:
             if self._analysis_server is not None:
                 self._analysis_server.close()
 
-    def _open_analysis(self, session, directory):
-        """用户显式请求时才启动分析页面，不进入导航渲染锁。"""
+    def _open_analysis(self, session: ClientSession, directory: Path | None) -> None:
+        """Start the read-only analysis service on demand without holding the render lock."""
         if directory is None or session.busy:
             return
         try:
             with self._analysis_lock:
                 if self._analysis_server is None:
                     from seg_utils.analysis_viewer import start_analysis_server
+
                     self._analysis_server = start_analysis_server(
-                        self.output_path, host=self._analysis_host,
-                        port=self._analysis_port, spatial_port=self._spatial_port,
+                        self.output_path,
+                        host=self._analysis_host,
+                        port=self._analysis_port,
+                        spatial_port=self._spatial_port,
                     )
             from seg_utils.viser_client import open_analysis_page
-            open_analysis_page(session.client, self._analysis_server.port, str(directory))
+
+            open_analysis_page(
+                session.client, self._analysis_server.port, str(directory)
+            )
         except Exception as error:
             self._notify_error(session, f"Could not open analysis: {error}")
 
@@ -230,7 +235,9 @@ class InteractiveSegmentationViewer:
             publish=lambda generation, image, settled: self._publish_live_image(
                 session, generation, image, settled
             ),
-            report_error=lambda error: self._report_render_error(session, error),
+            report_error=lambda error: self._report_render_error(
+                session, error
+            ),
             settled_only=session.navigation_renderer == "hybrid",
             background_rgb=_background_rgb(session.background_color),
         )
@@ -295,7 +302,7 @@ class InteractiveSegmentationViewer:
             max=5.0,
             step=0.1,
             initial_value=1.0,
-            hint=("Scales camera-local W/A/S/D/Q/E movement in Navigate mode."),
+            hint="Scales camera-local W/A/S/D/Q/E movement in Navigate mode.",
         )
         rotation_speed = client.gui.add_slider(
             "Rotation speed",
@@ -356,66 +363,84 @@ class InteractiveSegmentationViewer:
 
             session.planning = PlanningPanel(self, session)
 
-            with client.gui.add_folder("Completion & mask quality", expand_by_default=False):
+            with client.gui.add_folder(
+                "View Curation & Mask Quality", expand_by_default=False
+            ):
                 client.gui.add_markdown(
-                    "### Segmentation settings  \n"
+                    "### View planning & DINO three-zone screening  \n"
                     "Segment and Rerun segmentation automatically prepare the current camera plan."
                 )
                 segmentation_preset = client.gui.add_dropdown(
                     "Segmentation preset",
-                    options=("General (six-face)", "Large building (rendered evidence)"),
+                    options=(
+                        "General (six-face)",
+                        "Large building (ring & contour prune)",
+                    ),
                     initial_value="General (six-face)",
                 )
                 preset_hint = client.gui.add_markdown(
-                    "General: coarse-model six-face completion; ABR is applied manually."
+                    "General: six-face completion with artifact-aware directional curation, "
+                    "DINO three-zone voting, hidden-BG filter, 40-step edge refinement, and two-stage BG cleanup."
                 )
                 enable_completion = client.gui.add_checkbox(
-                    "Enable completion",
+                    "Enable multi-view completion",
                     initial_value=True,
                 )
                 completion_views = client.gui.add_slider(
-                    "Six-face SAM frames (including query)",
+                    "Virtual SAM frames (including query)",
                     min=6,
                     max=64,
                     step=1,
-                    initial_value=32,
+                    initial_value=ArbitraryViewConfig.completion_views,
+                )
+                use_view_curation = client.gui.add_checkbox(
+                    "Artifact & directional view curation",
+                    initial_value=ArbitraryViewConfig.use_view_curation,
+                    hint=(
+                        "Drop bottom views (el < -15 deg) and coarse-artifact-dominated views, "
+                        "and concentrate fit views in clean viewing directions."
+                    ),
                 )
                 use_dino_local_positive_gate = client.gui.add_checkbox(
-                    "DINO local foreground check",
+                    "DINO foreground check",
                     initial_value=True,
                     hint=(
-                        "Use the Query appearance to check supplemental foreground. "
-                        "Available with completion in either preset."
+                        "Partition supplemental views into confirmed positive, ignore/exempt, "
+                        "and negative zones using the Query-trained DINO head."
                     ),
                 )
                 dino_local_positive_threshold = client.gui.add_slider(
-                    "DINO foreground threshold",
+                    "DINO positive threshold",
                     min=0.0,
                     max=1.0,
                     step=0.05,
-                    initial_value=0.5,
+                    initial_value=0.50,
+                    hint="Higher values withdraw more uncertain SAM foreground pixels.",
+                )
+                dino_negative_exempt_threshold = client.gui.add_slider(
+                    "DINO negative-exempt threshold",
+                    min=0.50,
+                    max=1.0,
+                    step=0.05,
+                    initial_value=ArbitraryViewConfig.dino_negative_exempt_threshold,
                     hint=(
-                        "Higher values remove more uncertain foreground evidence. "
-                        "Changes require Rerun segmentation."
+                        "Pixels outside the SAM mask with DINO score >= this threshold "
+                        "abstain from casting negative votes."
                     ),
                 )
-                dino_status = client.gui.add_markdown('DINO: enabled by default; freezing prepares CPU weights, Segment warms the GPU.')
-                dino_prepare = client.gui.add_button('Prepare / retry DINO')
-                use_rendered_query_votes = client.gui.add_checkbox(
-                    'Rendered Query votes (three-state)', initial_value=False,
-                    hint='Three-state only. Continuous voting always uses full-scene Query contributions; background veto stays independent.')
-                use_full_scene_background_veto = client.gui.add_checkbox(
-                    'Multi-view background veto', initial_value=False,
-                    hint='Extra full-scene render + SAM pass; independent of Query voting.')
+                dino_status = client.gui.add_markdown(
+                    "DINO: enabled by default; freezing prepares CPU weights, Segment warms the GPU."
+                )
+                dino_prepare = client.gui.add_button("Prepare / retry DINO")
                 sam_predicted_iou_threshold = client.gui.add_slider(
                     "SAM predicted-IoU threshold",
                     min=0.0,
                     max=1.0,
                     step=0.01,
-                    initial_value=0.5,
+                    initial_value=0.50,
                 )
                 save_background = client.gui.add_checkbox(
-                    "Save background model",
+                    "Save background PLY",
                     initial_value=False,
                 )
                 api_url = client.gui.add_text(
@@ -423,112 +448,161 @@ class InteractiveSegmentationViewer:
                     initial_value=self.sam_api_url,
                 )
 
-            with client.gui.add_folder("Voting", expand_by_default=False):
+            with client.gui.add_folder(
+                "Continuous Voting & Hidden-BG Filter", expand_by_default=False
+            ):
                 client.gui.add_markdown(
-                    "Update voting reuses saved evidence and resets connectivity and ABR. "
-                    "The result then equals Voting: Saved. First switch on an older result may render "
-                    "missing contributions once; it does not rerun SAM or DINO."
-                )
-                voting_method = client.gui.add_dropdown(
-                    "Voting method", options=tuple(METHOD_LABELS.values()),
-                    initial_value=METHOD_LABELS["continuous"],
-                    hint="Continuous aggregates visible contributions over the whole coarse pool; the score is not a probability.",
+                    "Continuous voting aggregates visible three-zone contributions over the coarse pool. "
+                    "The hidden-background filter then strips buried under-surface splats and multi-view visual-hull violators."
                 )
                 voting_threshold = client.gui.add_slider(
-                    "Multi-view voting threshold",
+                    "Foreground contribution threshold",
                     min=0.0,
                     max=1.0,
                     step=0.01,
-                    initial_value=0.7,
+                    initial_value=0.70,
                 )
-                update_voting_button = client.gui.add_button(
-                    "Update voting", color="blue", disabled=True,
-                )
-                voting_status = client.gui.add_markdown("No applied voting threshold yet.")
-            with client.gui.add_folder("3D Connectivity", expand_by_default=False):
-                use_3d_connectivity = client.gui.add_checkbox(
-                    "Enable 3D connectivity", initial_value=True,
-                    hint="Applies on Segment or Update connectivity. Uncheck and update to restore Voting: Saved.",
-                )
-                client.gui.add_markdown(
-                    "Only Voting: Saved enters connectivity; Unknown is not grown into foreground. "
-                    "Update uses the last applied voting threshold, ignoring pending edits in Voting."
-                )
-                core_min_positive_views = client.gui.add_slider(
-                    "Core minimum positive views",
-                    min=1,
-                    max=64,
-                    step=1,
-                    initial_value=4,
+                use_hidden_bg_filter = client.gui.add_checkbox(
+                    "Strip hidden & overflowing background",
+                    initial_value=ArbitraryViewConfig.use_hidden_bg_filter,
                     hint=(
-                        "With a value of 1, angular separation is not required for the core."
+                        "Remove Gaussians in F0 that are buried beneath full-scene surfaces "
+                        "or violate the unoccluded visual hull across multiple views."
                     ),
                 )
-                core_min_view_separation = client.gui.add_slider(
-                    "Core minimum view separation (deg)",
-                    min=0.0,
-                    max=180.0,
-                    step=5.0,
-                    initial_value=45.0,
+                update_voting_button = client.gui.add_button(
+                    "Update voting & hidden-BG filter",
+                    color="blue",
+                    disabled=True,
                 )
-                connectivity_scale_multiplier = client.gui.add_slider(
-                    "Connectivity radius / Gaussian scale",
-                    min=0.1,
-                    max=5.0,
-                    step=0.1,
-                    initial_value=1.2,
+                voting_status = client.gui.add_markdown(
+                    "No completed voting result yet."
                 )
-                update_connectivity_button = client.gui.add_button(
-                    "Update connectivity", color="blue", disabled=True,
-                )
-                connectivity_status = client.gui.add_markdown("No completed result yet.")
 
-            with client.gui.add_folder("ABR refinement", expand_by_default=False):
-                client.gui.add_markdown("### ABR boundary refinement")
+            with client.gui.add_folder(
+                "Foreground Edge Refinement", expand_by_default=False
+            ):
+                auto_boundary_refinement = client.gui.add_checkbox(
+                    "Run edge refinement automatically",
+                    initial_value=ArbitraryViewConfig.auto_boundary_refinement,
+                )
+                fg_refine_steps = client.gui.add_slider(
+                    "Joint fine-tune steps",
+                    min=0,
+                    max=160,
+                    step=20,
+                    initial_value=ArbitraryViewConfig.fg_refine_steps,
+                    hint=(
+                        "Default 40 steps of boundary scale + opacity fine-tuning after ABR initialization. "
+                        "Set to 0 for analytic axis compression only."
+                    ),
+                )
                 abr_min_compression = client.gui.add_slider(
-                    "ABR minimum compression",
+                    "Minimum scale ratio",
                     min=0.01,
                     max=1.0,
                     step=0.01,
-                    initial_value=0.2,
+                    initial_value=ArbitraryViewConfig.abr_min_compression,
                 )
                 abr_tolerance_ratio = client.gui.add_slider(
-                    "ABR overflow tolerance",
+                    "Overflow view tolerance",
                     min=0.0,
                     max=1.0,
                     step=0.01,
-                    initial_value=0.2,
+                    initial_value=ArbitraryViewConfig.abr_tolerance_ratio,
                 )
-                auto_boundary_refinement = client.gui.add_checkbox(
-                    "Apply ABR after segmentation", initial_value=False,
+                use_speck_governance = client.gui.add_checkbox(
+                    "Clear collapsed boundary specks",
+                    initial_value=ArbitraryViewConfig.use_speck_governance,
+                    hint=(
+                        "Enforce a 0.18x scale floor, couple scale compression with opacity decay, "
+                        "and clear collapsed boundary pinpoint specks."
+                    ),
                 )
-
-            with client.gui.add_folder("Saved evidence adjustments", expand_by_default=False):
                 client.gui.add_markdown(
-                    "Voting and ABR actions reuse saved evidence without calling "
-                    "SAM. **Rerun segmentation** automatically prepares the current plan, reuses Query evidence, "
-                    "and reruns completion SAM. Updating voting "
-                    "and 3D connectivity removes ABR; reapplying ABR starts from "
-                    "the uncompressed voting result. DINO settings require a "
-                    "new segmentation run; cached voting retains its saved check."
+                    "Edge refinement starts from the unrefined baseline F1 (fine.ply) using domain-aligned occlusion exemptions."
                 )
                 update_abr_button = client.gui.add_button(
-                    "Apply / update ABR",
+                    "Apply / update refinement",
                     color="blue",
                     disabled=True,
                 )
                 remove_abr_button = client.gui.add_button(
-                    "Remove ABR",
+                    "Restore unrefined baseline",
                     disabled=True,
                 )
+                abr_status = client.gui.add_markdown(
+                    "No edge refinement applied yet."
+                )
 
-            segment_button = client.gui.add_button("Segment", color="green", disabled=True)
+            with client.gui.add_folder(
+                "Background Remnant Cleanup", expand_by_default=False
+            ):
+                use_ownership = client.gui.add_checkbox(
+                    "Enable exposure cleanup (Stage 1)",
+                    initial_value=ArbitraryViewConfig.use_ownership,
+                    hint="Remove coarse-pool remnants newly exposed inside foreground masks after hiding the object.",
+                )
+                ownership_min_foreground_share = client.gui.add_slider(
+                    "Minimum foreground exposure share",
+                    min=0.0,
+                    max=1.0,
+                    step=0.01,
+                    initial_value=ArbitraryViewConfig.ownership_min_foreground_share,
+                )
+                ownership_min_positive_view_separation_degrees = (
+                    client.gui.add_slider(
+                        "Minimum view separation (deg)",
+                        min=0.0,
+                        max=180.0,
+                        step=1.0,
+                        initial_value=ArbitraryViewConfig.ownership_min_positive_view_separation_degrees,
+                    )
+                )
+                use_inpaint_contour_prune = client.gui.add_checkbox(
+                    "Enable inpaint contour prune (Stage 2)",
+                    initial_value=ArbitraryViewConfig.use_inpaint_contour_prune,
+                    hint="Run fast 3-layer depth-slab inpaint-guided pruning to clean outer contours and contact shadows.",
+                )
+                contour_prune_steps = client.gui.add_slider(
+                    "Contour prune steps",
+                    min=40,
+                    max=240,
+                    step=20,
+                    initial_value=ArbitraryViewConfig.contour_prune_steps,
+                )
+                use_deep_contour_cleanup = client.gui.add_checkbox(
+                    "Deep rim & contour cleanup",
+                    initial_value=ArbitraryViewConfig.use_deep_contour_cleanup,
+                    hint=(
+                        "Expand target zone to 9x9, dilate Telea hole by 7x7, unlock rim false-floor splats, "
+                        "and prioritize zero-external-impact candidates in safety filtering."
+                    ),
+                )
+                contour_prune_early_stop = client.gui.add_checkbox(
+                    "Early stop on convergence",
+                    initial_value=ArbitraryViewConfig.contour_prune_early_stop,
+                )
+                update_ownership_button = client.gui.add_button(
+                    "Update background cleanup",
+                    color="blue",
+                    disabled=True,
+                )
+                ownership_status = client.gui.add_markdown(
+                    "No completed background cleanup result yet."
+                )
+
+            segment_button = client.gui.add_button(
+                "Segment", color="green", disabled=True
+            )
             rerun_segmentation_button = client.gui.add_button(
-                "Rerun segmentation", color="green", disabled=True,
-                hint="Reuse the saved Query, prepare the current settings, and rerun completion in a new experiment.",
+                "Rerun segmentation",
+                color="green",
+                disabled=True,
+                hint="Reuse the saved Query and run completion with SAM and the current settings in a new experiment.",
             )
             session.planning.return_query = client.gui.add_button(
-                "Return to frozen Query", disabled=True, visible=False,
+                "Return to frozen Query", disabled=True, visible=False
             )
             session.diagnostics = DiagnosticsPanel(self, session)
 
@@ -551,32 +625,38 @@ class InteractiveSegmentationViewer:
             "background_color": background_color,
             "movement_speed": movement_speed,
             "rotation_speed": rotation_speed,
-            "voting_method": voting_method,
             "voting_threshold": voting_threshold,
+            "use_hidden_bg_filter": use_hidden_bg_filter,
             "voting_status": voting_status,
-            "use_3d_connectivity": use_3d_connectivity,
-            "connectivity_status": connectivity_status,
-            "core_min_positive_views": core_min_positive_views,
-            "core_min_view_separation": core_min_view_separation,
-            "connectivity_scale_multiplier": connectivity_scale_multiplier,
+            "use_ownership": use_ownership,
+            "ownership_min_foreground_share": ownership_min_foreground_share,
+            "ownership_min_positive_view_separation_degrees": ownership_min_positive_view_separation_degrees,
+            "use_inpaint_contour_prune": use_inpaint_contour_prune,
+            "contour_prune_steps": contour_prune_steps,
+            "use_deep_contour_cleanup": use_deep_contour_cleanup,
+            "contour_prune_early_stop": contour_prune_early_stop,
+            "ownership_status": ownership_status,
             "enable_completion": enable_completion,
             "segmentation_preset": segmentation_preset,
             "preset_hint": preset_hint,
-            "auto_boundary_refinement": auto_boundary_refinement,
             "completion_views": completion_views,
+            "use_view_curation": use_view_curation,
             "use_dino_local_positive_gate": use_dino_local_positive_gate,
             "dino_local_positive_threshold": dino_local_positive_threshold,
+            "dino_negative_exempt_threshold": dino_negative_exempt_threshold,
             "sam_predicted_iou_threshold": sam_predicted_iou_threshold,
-            "use_rendered_query_votes": use_rendered_query_votes,
-            "use_full_scene_background_veto": use_full_scene_background_veto,
             "dino_status": dino_status,
             "dino_prepare": dino_prepare,
             "save_background": save_background,
+            "auto_boundary_refinement": auto_boundary_refinement,
+            "fg_refine_steps": fg_refine_steps,
             "abr_min_compression": abr_min_compression,
             "abr_tolerance_ratio": abr_tolerance_ratio,
+            "use_speck_governance": use_speck_governance,
+            "abr_status": abr_status,
             "api_url": api_url,
             "update_voting": update_voting_button,
-            "update_connectivity": update_connectivity_button,
+            "update_ownership": update_ownership_button,
             "rerun_segmentation": rerun_segmentation_button,
             "update_abr": update_abr_button,
             "remove_abr": remove_abr_button,
@@ -589,49 +669,51 @@ class InteractiveSegmentationViewer:
         client = session.client
         handles = session.handles
 
-        @handles["voting_method"].on_update
-        def _(_) -> None:
-            with session.lock:
-                method = next(key for key, label in METHOD_LABELS.items()
-                              if label == handles["voting_method"].value)
-                if method != session.voting_ui_method:
-                    session.voting_thresholds[session.voting_ui_method] = float(handles["voting_threshold"].value)
-                    session.voting_ui_method = method
-                    handles["voting_threshold"].value = session.voting_thresholds[method]
-                handles["voting_threshold"].label = (
-                    "Foreground contribution share" if method == "continuous" else "Multi-view voting threshold")
-
         @handles["segmentation_preset"].on_update
         def _(_) -> None:
             with session.lock:
-                building = handles["segmentation_preset"].value.startswith("Large building")
+                building = handles["segmentation_preset"].value.startswith(
+                    "Large building"
+                )
                 handles["enable_completion"].value = True
                 handles["enable_completion"].disabled = building
-                handles["completion_views"].value = 25 if building else 32
+                handles["completion_views"].value = (
+                    25 if building else ArbitraryViewConfig.completion_views
+                )
                 handles["completion_views"].disabled = building
                 handles["completion_views"].label = (
-                    "Building SAM frames (including query)" if building else "Six-face SAM frames (including query)"
+                    "Building SAM frames (including query)"
+                    if building
+                    else "Virtual SAM frames (including query)"
                 )
-                session.voting_thresholds["three_state"] = 1.0 if building else 0.7
-                if session.voting_ui_method == "three_state":
-                    handles["voting_threshold"].value = session.voting_thresholds["three_state"]
-                handles["use_rendered_query_votes"].value = building
-                handles["use_full_scene_background_veto"].value = building
-                handles["auto_boundary_refinement"].value = False
-                handles["abr_min_compression"].value = 0.2
-                handles["abr_tolerance_ratio"].value = 0.2
-                handles["core_min_positive_views"].value = 4
-                handles["use_3d_connectivity"].value = True
-                handles["core_min_view_separation"].value = 45.0
-                handles["connectivity_scale_multiplier"].value = 1.2
-                handles["sam_predicted_iou_threshold"].value = 0.5
+                handles["use_view_curation"].value = not building
+                handles["voting_threshold"].value = 0.70
+                handles["use_hidden_bg_filter"].value = True
+                handles["auto_boundary_refinement"].value = not building
+                handles["fg_refine_steps"].value = ArbitraryViewConfig.fg_refine_steps
+                handles["abr_min_compression"].value = ArbitraryViewConfig.abr_min_compression
+                handles["abr_tolerance_ratio"].value = ArbitraryViewConfig.abr_tolerance_ratio
+                handles["use_speck_governance"].value = True
+                handles["use_ownership"].value = ArbitraryViewConfig.use_ownership
+                handles["ownership_min_foreground_share"].value = (
+                    ArbitraryViewConfig.ownership_min_foreground_share
+                )
+                handles["ownership_min_positive_view_separation_degrees"].value = (
+                    ArbitraryViewConfig.ownership_min_positive_view_separation_degrees
+                )
+                handles["use_inpaint_contour_prune"].value = True
+                handles["contour_prune_steps"].value = 160
+                handles["use_deep_contour_cleanup"].value = True
+                handles["contour_prune_early_stop"].value = False
+                handles["sam_predicted_iou_threshold"].value = 0.50
                 handles["preset_hint"].content = (
-                    "Large building: rendered Query evidence, coarse-model completion, "
-                    "and full-scene visible background checks. "
+                    "Large building: bidirectional ring completion, DINO three-zone voting, "
+                    "hidden-BG filter, and two-stage BG contour prune (160 steps). "
                     "Uses **Map up axis**; elevated queries fall back to six faces. "
-                    "Defaults: 25 views, three-state threshold 1.0, continuous threshold 0.7, ABR off. Changes require **Rerun segmentation**."
-                    if building else
-                    "General: coarse-model six-face completion; ABR is applied manually."
+                    "Edge refinement is off by default. Changes require **Rerun segmentation**."
+                    if building
+                    else "General: six-face completion with artifact-aware directional curation, "
+                    "DINO three-zone voting, hidden-BG filter, 40-step edge refinement, and two-stage BG cleanup."
                 )
                 self._sync_completion_controls_unlocked(session)
 
@@ -640,9 +722,18 @@ class InteractiveSegmentationViewer:
                 self._sync_completion_controls_unlocked(session)
 
         handles["enable_completion"].on_update(update_completion_controls)
-        handles["use_dino_local_positive_gate"].on_update(update_completion_controls)
-        handles["use_dino_local_positive_gate"].on_update(lambda _: self._prepare_dino(session))
-        handles["dino_prepare"].on_click(lambda _: self._prepare_dino(session, explicit=True))
+        handles["use_dino_local_positive_gate"].on_update(
+            update_completion_controls
+        )
+        handles["use_inpaint_contour_prune"].on_update(
+            update_completion_controls
+        )
+        handles["use_dino_local_positive_gate"].on_update(
+            lambda _: self._prepare_dino(session)
+        )
+        handles["dino_prepare"].on_click(
+            lambda _: self._prepare_dino(session, explicit=True)
+        )
 
         @client.camera.on_update
         def _(camera: viser.CameraHandle) -> None:
@@ -655,7 +746,8 @@ class InteractiveSegmentationViewer:
                     return
                 navigation_renderer = session.navigation_renderer
                 restore_browser_preview = (
-                    navigation_renderer == "hybrid" and session.settled_image_visible
+                    navigation_renderer == "hybrid"
+                    and session.settled_image_visible
                 )
                 if restore_browser_preview:
                     session.settled_image_visible = False
@@ -711,9 +803,9 @@ class InteractiveSegmentationViewer:
         def _(_) -> None:
             self._run_result_postprocess(session, "voting")
 
-        @handles["update_connectivity"].on_click
+        @handles["update_ownership"].on_click
         def _(_) -> None:
-            self._run_result_postprocess(session, "connectivity")
+            self._run_result_postprocess(session, "ownership")
 
         @handles["update_abr"].on_click
         def _(_) -> None:
@@ -769,13 +861,15 @@ class InteractiveSegmentationViewer:
                     return
                 session.settled_image_visible = True
             quality = (
-                self.config.final_jpeg_quality if settled else self.config.jpeg_quality
+                self.config.final_jpeg_quality
+                if settled
+                else self.config.jpeg_quality
             )
-            # Keep the generation check and client message batch under the
-            # same session lock. Otherwise a newer camera event could land
-            # between them and let an old full-resolution frame win the race.
             with session.client.atomic():
-                if navigation_renderer == "hybrid" and browser_splats is not None:
+                if (
+                    navigation_renderer == "hybrid"
+                    and browser_splats is not None
+                ):
                     browser_splats.visible = False
                 session.client.scene.set_background_image(
                     image,
@@ -866,7 +960,11 @@ class InteractiveSegmentationViewer:
         cached = session.browser_scene_cache.get(data.cache_key)
         if cached is not None:
             handle, previous_mask = cached
-            mask_key = None if session.display_selection is None else session.display_selection.key
+            mask_key = (
+                None
+                if session.display_selection is None
+                else session.display_selection.key
+            )
             with session.client.atomic():
                 if session.browser_splats is not None:
                     session.browser_splats.visible = False
@@ -892,11 +990,18 @@ class InteractiveSegmentationViewer:
             session.browser_splat_generation = generation
         if previous_handle is not None:
             previous_handle.visible = False
-        mask_key = None if session.display_selection is None else session.display_selection.key
+        mask_key = (
+            None
+            if session.display_selection is None
+            else session.display_selection.key
+        )
         session.browser_scene_cache[data.cache_key] = (next_handle, mask_key)
-        # Keep the shared original and current pool; discard old experiment nodes.
         for key, (handle, _) in list(session.browser_scene_cache.items()):
-            is_original = key is not None and key[0] == self.renderer.original_ply_path and key[3] is None
+            is_original = (
+                key is not None
+                and key[0] == self.renderer.original_ply_path
+                and key[3] is None
+            )
             if key != data.cache_key and not is_original:
                 handle.remove()
                 del session.browser_scene_cache[key]
@@ -936,7 +1041,9 @@ class InteractiveSegmentationViewer:
             session.settled_image_visible = False
             if session.navigation_renderer == "hybrid":
                 if session.worker is None:
-                    raise RuntimeError("Hybrid refinement worker is unavailable")
+                    raise RuntimeError(
+                        "Hybrid refinement worker is unavailable"
+                    )
                 session.worker.set_settled_only(True)
                 generation = session.worker.resume(camera_state)
                 with session.lock:
@@ -1163,25 +1270,18 @@ class InteractiveSegmentationViewer:
             if bool(handles["enable_completion"].value)
             else 0
         )
+        building = handles["segmentation_preset"].value.startswith(
+            "Large building"
+        )
         config = ArbitraryViewConfig(
-            completion_strategy=(
-                "full_ring" if handles["segmentation_preset"].value.startswith("Large building") else "six_face"
-            ),
+            completion_strategy="full_ring" if building else "six_face",
             model_up_axis=session.query_up_axis,
-            use_full_scene_background_veto=bool(handles["use_full_scene_background_veto"].value),
-            use_rendered_query_votes=bool(handles["use_rendered_query_votes"].value),
-            auto_boundary_refinement=bool(handles["auto_boundary_refinement"].value),
-            voting_method=next(key for key, label in METHOD_LABELS.items() if label == handles["voting_method"].value),
-            voting_threshold=float(handles["voting_threshold"].value),
-            use_3d_connectivity=bool(handles["use_3d_connectivity"].value),
-            core_min_positive_views=int(handles["core_min_positive_views"].value),
-            core_min_view_separation_degrees=float(
-                handles["core_min_view_separation"].value
-            ),
-            connectivity_scale_multiplier=float(
-                handles["connectivity_scale_multiplier"].value
-            ),
             completion_views=completion_view_count,
+            use_view_curation=(
+                completion_view_count > 0
+                and not building
+                and bool(handles["use_view_curation"].value)
+            ),
             use_dino_local_positive_gate=(
                 completion_view_count > 0
                 and bool(handles["use_dino_local_positive_gate"].value)
@@ -1189,36 +1289,74 @@ class InteractiveSegmentationViewer:
             dino_local_positive_threshold=float(
                 handles["dino_local_positive_threshold"].value
             ),
+            dino_negative_exempt_threshold=float(
+                handles["dino_negative_exempt_threshold"].value
+            ),
             dino_model_path=self.dino_model_path,
             sam_predicted_iou_threshold=float(
                 handles["sam_predicted_iou_threshold"].value
             ),
+            voting_threshold=float(handles["voting_threshold"].value),
+            use_hidden_bg_filter=bool(handles["use_hidden_bg_filter"].value),
+            auto_boundary_refinement=bool(
+                handles["auto_boundary_refinement"].value
+            ),
+            fg_refine_steps=int(handles["fg_refine_steps"].value),
             abr_min_compression=float(handles["abr_min_compression"].value),
             abr_tolerance_ratio=float(handles["abr_tolerance_ratio"].value),
+            use_speck_governance=bool(handles["use_speck_governance"].value),
+            use_ownership=bool(handles["use_ownership"].value),
+            ownership_min_foreground_share=float(
+                handles["ownership_min_foreground_share"].value
+            ),
+            ownership_min_positive_view_separation_degrees=float(
+                handles["ownership_min_positive_view_separation_degrees"].value
+            ),
+            use_inpaint_contour_prune=bool(
+                handles["use_inpaint_contour_prune"].value
+            ),
+            contour_prune_steps=int(handles["contour_prune_steps"].value),
+            use_deep_contour_cleanup=bool(
+                handles["use_deep_contour_cleanup"].value
+            ),
+            contour_prune_early_stop=bool(
+                handles["contour_prune_early_stop"].value
+            ),
             save_background=bool(handles["save_background"].value),
             api_url=str(handles["api_url"].value).strip(),
             **session.planning.config_values(),
         )
         return query, config
 
-    def _prepare_dino(self, session, explicit=False):
+    def _prepare_dino(self, session: ClientSession, explicit: bool = False) -> None:
         with session.lock:
-            if session.busy or (not explicit and not session.handles["use_dino_local_positive_gate"].value):
+            if session.busy or (
+                not explicit
+                and not session.handles["use_dino_local_positive_gate"].value
+            ):
                 return
             if not session.frozen:
-                session.handles["dino_status"].content = 'DINO queued: freeze a Query to prepare safely.'
+                session.handles["dino_status"].content = (
+                    "DINO queued: freeze a Query to prepare safely."
+                )
                 return
         if not self._dino_preload_lock.acquire(blocking=False):
-            session.handles["dino_status"].content = 'DINO preparation already running.'
+            session.handles["dino_status"].content = (
+                "DINO preparation already running."
+            )
             return
 
         def prepare():
-            session.handles["dino_status"].content = 'DINO loading weights on CPU; navigation GPU remains available.'
+            session.handles["dino_status"].content = (
+                "DINO loading weights on CPU; navigation GPU remains available."
+            )
             try:
                 self.dino_provider.prepare(self.dino_model_path, prefetch=True)
                 message = format_dino_status(self.dino_provider.diagnostics())
             except Exception as error:
-                message = 'DINO 准备失败，请点击 Prepare / retry DINO 重试。'
+                message = (
+                    "DINO preparation failed; click Prepare / retry DINO to retry."
+                )
                 self._notify_error(session, str(error))
             finally:
                 self._dino_preload_lock.release()
@@ -1227,13 +1365,19 @@ class InteractiveSegmentationViewer:
             for target in sessions:
                 target.handles["dino_status"].content = message
 
-        threading.Thread(target=prepare, name='vcar-dino-prepare', daemon=True).start()
+        threading.Thread(
+            target=prepare, name="vcar-dino-prepare", daemon=True
+        ).start()
 
     def _query_context(self, session: ClientSession):
-        return replace(self.ctx, background=torch.as_tensor(
-            _background_rgb(session.query_background_color),
-            dtype=self.ctx.background.dtype, device=self.ctx.background.device,
-        ))
+        return replace(
+            self.ctx,
+            background=torch.as_tensor(
+                _background_rgb(session.query_background_color),
+                dtype=self.ctx.background.dtype,
+                device=self.ctx.background.device,
+            ),
+        )
 
     def _run_segmentation(
         self,
@@ -1292,14 +1436,20 @@ class InteractiveSegmentationViewer:
                 "Using the displayed Query mask and current settings. Navigation is paused.",
             )
             if config.use_dino_local_positive_gate:
-                # Join preparation before acquiring the renderer lock (fixed lock order).
-                self.dino_provider.prepare(config.dino_model_path, compute_lock=self.renderer.lock)
-                handles["dino_status"].content = format_dino_status(self.dino_provider.diagnostics())
+                self.dino_provider.prepare(
+                    config.dino_model_path, compute_lock=self.renderer.lock
+                )
+                handles["dino_status"].content = format_dino_status(
+                    self.dino_provider.diagnostics()
+                )
             preview = session.planning.prepare(query, config, mask)
-            write_run_state(output_dir, "running", preview=preview.snapshot_path)
-            self._set_status(session, "**State:** Segmenting with the prepared camera plan. Navigation is paused.")
-            # Planning releases its renderer lock before updating session state.
-            # Borrow the same resident source again; no unload/reload in between.
+            write_run_state(
+                output_dir, "running", preview=preview.snapshot_path
+            )
+            self._set_status(
+                session,
+                "**State:** Segmenting with the prepared camera plan. Navigation is paused.",
+            )
             with self.renderer.borrow_original_model() as source_model:
                 result = run_arbitrary_view_pipeline(
                     ctx=self._query_context(session),
@@ -1314,35 +1464,45 @@ class InteractiveSegmentationViewer:
 
             params = result["params"]
             segmentation_complete = True
-            write_run_state(output_dir, "completed", preview=preview.snapshot_path)
+            write_run_state(
+                output_dir, "completed", preview=preview.snapshot_path
+            )
             completion = params["view_completion"]
-            applied_threshold = completion.get('voting_threshold')
-            if applied_threshold is not None:
-                applied_method = METHOD_LABELS[completion.get('voting_method', 'three_state')]
-                handles['voting_status'].content = f'Last applied: {applied_method}, threshold {applied_threshold:.2f}'
-            else:
-                handles['voting_status'].content = 'Voting not applied: Query-only result.'
-            boundary = params["post_processing"]["boundary_compression"]
-            self._set_connectivity_status(session, completion.get('geometric_filter'))
+            post_processing = params["post_processing"]
+            boundary = post_processing["boundary_compression"]
+            self._set_voting_status(session, completion)
+            self._set_abr_status(session, boundary)
+            self._set_ownership_status(
+                session,
+                post_processing.get("ownership"),
+                post_processing.get("contour_prune"),
+            )
             with session.lock:
                 session.result_path = result["seg_path"]
                 session.postprocess_state = result["postprocess_state"]
-                session.diagnostics.attach(output_dir)
                 session.abr_applied = bool(boundary["applied"])
+                session.diagnostics.attach(output_dir, post_processing)
             self._activate_interactive_scene(
                 session,
                 SCENE_RESULT,
                 camera_state=session.frozen_viewer_camera,
+            )
+            curation = completion.get("view_curation", {})
+            curation_line = (
+                f"Curated views: {curation.get('kept_views', completion['valid_masks'])}/"
+                f"{curation.get('total_views', completion['rendered_views'])}  \n"
+                if curation
+                else f"Rendered completion views: {completion['rendered_views']}  \n"
             )
             self._set_status(
                 session,
                 "**State:** Exploring segmented 3DGS  \n"
                 "Use **W/A/S/D**, **Q/E**, and the mouse to inspect the "
                 "result.  \n"
-                f"Final Gaussians: {params['final_gaussians']}  \n"
-                f"Rendered completion views: {completion['rendered_views']}  \n"
-                "Open **Analyze result** for per-view screening and planning.  \n"
-                f"Output: `{result['seg_path']}`",
+                f"Final Gaussians: {params['final_gaussians']:,}  \n"
+                + curation_line
+                + "Open **Analyze result** for per-view screening and 3D spatial planning.  \n"
+                + f"Output: `{result['seg_path']}`",
             )
             session.client.add_notification(
                 "Segmentation complete",
@@ -1365,18 +1525,108 @@ class InteractiveSegmentationViewer:
                 handles["resume"].disabled = False
                 self._set_result_tuning_controls_unlocked(session)
             if not session.frozen:
-                self._resume_navigation_rendering(session, ViewerCameraState.capture(session.client.camera))
+                self._resume_navigation_rendering(
+                    session, ViewerCameraState.capture(session.client.camera)
+                )
 
     @staticmethod
-    def _set_connectivity_status(session, diagnostics):
-        if not diagnostics or diagnostics.get('strategy') == 'disabled_for_query_only':
-            text = 'Connectivity unavailable: no completion voting result.'
-        elif diagnostics.get('applied', True):
-            count = diagnostics.get('disconnected_gaussians_removed', 0)
-            text = f'Applied to Voting: Saved. Removed here: {count:,}. Unknown is excluded before this stage.'
+    def _set_voting_status(
+        session: ClientSession,
+        completion: dict[str, Any] | None,
+    ) -> None:
+        if not completion or completion.get("voting_threshold") is None:
+            session.handles["voting_status"].content = (
+                "Voting not applied: Query-only result."
+            )
+            return
+        thresh = float(completion["voting_threshold"])
+        hbg = completion.get("hidden_bg_filter", {})
+        vote_cnt = completion.get("voting_candidates", hbg.get("initial"))
+        kept_cnt = hbg.get("kept", vote_cnt)
+        rem_cnt = hbg.get("removed", 0)
+        if vote_cnt is not None and hbg.get("enabled", False):
+            text = (
+                f"Threshold {thresh:.2f} | Voting passed (F0): {vote_cnt:,} | "
+                f"Hidden-BG stripped: -{rem_cnt:,} -> Baseline (F1): {kept_cnt:,}"
+            )
+        elif vote_cnt is not None:
+            text = f"Threshold {thresh:.2f} | Voting passed (F0): {vote_cnt:,} (Hidden-BG filter off)"
         else:
-            text = 'Not applied to the current voting result. Final Foreground equals Voting: Saved.'
-        session.handles['connectivity_status'].content = text
+            text = f"Last applied: Continuous contribution voting, threshold {thresh:.2f}"
+        session.handles["voting_status"].content = text
+
+    @staticmethod
+    def _set_abr_status(
+        session: ClientSession,
+        boundary: dict[str, Any] | None,
+    ) -> None:
+        if not boundary or not boundary.get("applied"):
+            session.handles["abr_status"].content = (
+                "Edge refinement not applied; foreground equals Baseline (F1)."
+            )
+            return
+        steps = boundary.get("fg_refine_steps", 0)
+        comp = boundary.get("compressed_points", 0)
+        orig = boundary.get("original_points", 0)
+        pruned = boundary.get("pruned_speck_points", 0)
+        final_pts = boundary.get("final_points", orig)
+        session.handles["abr_status"].content = (
+            f"ABR compressed: {comp:,}/{orig:,} | Fine-tune steps: {steps} | "
+            f"Cleared specks & ghosts: {pruned:,} -> Final FG: {final_pts:,}"
+        )
+
+    @staticmethod
+    def _set_ownership_status(
+        session: ClientSession,
+        info: dict[str, Any] | None,
+        contour_info: dict[str, Any] | None = None,
+    ) -> None:
+        parts = []
+        own_cnt = 0
+        if info and info.get("applied"):
+            own_cnt = int(info.get("extra_gaussians", 0))
+            signed = info.get("signed_view_count", 0)
+            views = len(info.get("camera_ids", ()))
+            parts.append(
+                f"Exposure removed (Stage 1): {own_cnt:,} (views: {views}, signed: {signed})"
+            )
+        else:
+            reason = None if info is None else info.get("reason")
+            parts.append(
+                {
+                    "disabled": "Exposure cleanup is off.",
+                    "insufficient_views": "Exposure cleanup needs two separated positive views.",
+                    "no_candidates": "No eligible coarse rows to check for exposure.",
+                }.get(reason, "No completed background cleanup result yet.")
+            )
+
+        cp_cnt = 0
+        if contour_info and contour_info.get("applied"):
+            cp_cnt = int(contour_info.get("pruned_gaussians", 0))
+            ext = float(contour_info.get("worst_external_change", 0.0))
+            st = int(contour_info.get("steps_run", contour_info.get("steps", 0)))
+            parts.append(
+                f"Contour prune removed (Stage 2): {cp_cnt:,} (steps: {st}, ext change: {ext:.4f})"
+            )
+        elif contour_info and not contour_info.get("enabled", True):
+            parts.append("Contour prune (Stage 2) is off.")
+
+        if (info and info.get("applied")) or (
+            contour_info and contour_info.get("applied")
+        ):
+            parts.append(f"Total extra background deleted: {own_cnt + cp_cnt:,}")
+        text = "  \n".join(parts)
+        if info:
+            share = info.get("min_foreground_share")
+            separation = info.get("min_positive_view_separation_degrees")
+            if share is not None and separation is not None:
+                text += (
+                    f"  \nApplied minimums: exposure share {share:.2f}, "
+                    f"view separation {separation:g}°."
+                )
+            if info.get("evidence_reused"):
+                text += " Reused rendered exposure evidence."
+        session.handles["ownership_status"].content = text
 
     def _set_result_tuning_controls_unlocked(
         self,
@@ -1385,10 +1635,33 @@ class InteractiveSegmentationViewer:
         """Synchronize post-processing button state with the active result."""
         state = session.postprocess_state
         available = state is not None and session.result_path is not None
+        if not available:
+            self._set_ownership_status(session, None, None)
+        session.handles["use_ownership"].disabled = session.busy
+        session.handles["ownership_min_foreground_share"].disabled = (
+            session.busy
+        )
+        session.handles[
+            "ownership_min_positive_view_separation_degrees"
+        ].disabled = session.busy
+        session.handles["use_inpaint_contour_prune"].disabled = session.busy
+        prune_on = bool(session.handles["use_inpaint_contour_prune"].value)
+        session.handles["contour_prune_steps"].disabled = (
+            session.busy or not prune_on
+        )
+        session.handles["use_deep_contour_cleanup"].disabled = (
+            session.busy or not prune_on
+        )
+        session.handles["contour_prune_early_stop"].disabled = (
+            session.busy or not prune_on
+        )
+        session.handles["use_hidden_bg_filter"].disabled = session.busy
         session.handles["update_voting"].disabled = (
             session.busy or not available or not state.supports_voting_update
         )
-        session.handles["update_connectivity"].disabled = session.handles["update_voting"].disabled
+        session.handles["update_ownership"].disabled = (
+            session.handles["update_voting"].disabled
+        )
         session.handles["update_abr"].disabled = session.busy or not available
         session.handles["rerun_segmentation"].disabled = (
             session.busy
@@ -1415,10 +1688,11 @@ class InteractiveSegmentationViewer:
             if state is None or session.result_path is None:
                 self._notify_error(session, "Complete a segmentation first.")
                 return
-            if action in {"voting", "connectivity"} and not state.supports_voting_update:
+            selection_action = action in {"voting", "ownership"}
+            if selection_action and not state.supports_voting_update:
                 self._notify_error(
                     session,
-                    "Voting and connectivity updates require saved completion evidence.",
+                    "This update requires saved completion evidence.",
                 )
                 return
             session.busy = True
@@ -1427,105 +1701,157 @@ class InteractiveSegmentationViewer:
             self._pause_navigation_rendering(session)
             camera_state = ViewerCameraState.capture(session.client.camera)
             voting_threshold = float(session.handles["voting_threshold"].value)
-            voting_method = next(key for key, label in METHOD_LABELS.items()
-                                 if label == session.handles["voting_method"].value)
-            use_connectivity = bool(session.handles["use_3d_connectivity"].value)
-            core_min_positive_views = int(
-                session.handles["core_min_positive_views"].value
+            use_hidden_bg = bool(session.handles["use_hidden_bg_filter"].value)
+            if action == "ownership":
+                use_ownership = bool(session.handles["use_ownership"].value)
+                min_foreground_share = float(
+                    session.handles["ownership_min_foreground_share"].value
+                )
+                min_positive_view_separation_degrees = float(
+                    session.handles[
+                        "ownership_min_positive_view_separation_degrees"
+                    ].value
+                )
+                use_contour_prune = bool(
+                    session.handles["use_inpaint_contour_prune"].value
+                )
+                contour_steps = int(
+                    session.handles["contour_prune_steps"].value
+                )
+                deep_cleanup = bool(
+                    session.handles["use_deep_contour_cleanup"].value
+                )
+                early_stop = bool(
+                    session.handles["contour_prune_early_stop"].value
+                )
+            min_compression = float(
+                session.handles["abr_min_compression"].value
             )
-            core_min_view_separation = float(
-                session.handles["core_min_view_separation"].value
+            tolerance_ratio = float(
+                session.handles["abr_tolerance_ratio"].value
             )
-            connectivity_scale_multiplier = float(
-                session.handles["connectivity_scale_multiplier"].value
-            )
-            min_compression = float(session.handles["abr_min_compression"].value)
-            tolerance_ratio = float(session.handles["abr_tolerance_ratio"].value)
+            fg_refine_steps = int(session.handles["fg_refine_steps"].value)
+            use_speck_gov = bool(session.handles["use_speck_governance"].value)
 
         action_label = {
-            "voting": "Updating voting; resetting connectivity and ABR",
-            "connectivity": "Updating connectivity from the last applied voting result",
-            "abr": "Applying ABR from the uncompressed baseline",
-            "remove_abr": "Restoring the uncompressed voting result",
+            "voting": "Updating continuous voting & hidden-BG filter; resetting edge refinement",
+            "ownership": "Updating two-stage background cleanup for the current foreground",
+            "abr": "Applying foreground edge refinement from the baseline F1",
+            "remove_abr": "Restoring the unrefined foreground baseline F1",
         }.get(action)
         if action_label is None:
             with session.lock:
                 session.busy = False
                 self._sync_navigation_controls_unlocked(session)
                 self._set_result_tuning_controls_unlocked(session)
-            self._notify_error(session, f"Unknown post-processing action: {action}")
+            self._notify_error(
+                session, f"Unknown post-processing action: {action}"
+            )
             return
         self._set_status(session, f"**State:** {action_label}...")
 
         try:
-            with self.renderer.released_for_pipeline():
+            with self.renderer.borrow_original_model() as source_model:
                 if action == "voting":
                     result = update_arbitrary_voting_threshold(
                         state,
                         voting_threshold,
-                        voting_method=voting_method,
+                        use_hidden_bg_filter=use_hidden_bg,
+                        source_model=source_model,
                     )
-                elif action == "connectivity":
-                    result = update_arbitrary_connectivity(
+                elif action == "ownership":
+                    result = update_arbitrary_ownership(
                         state,
-                        enabled=use_connectivity,
-                        core_min_positive_views=core_min_positive_views,
-                        core_min_view_separation_degrees=(core_min_view_separation),
-                        connectivity_scale_multiplier=(connectivity_scale_multiplier),
+                        enabled=use_ownership,
+                        min_foreground_share=min_foreground_share,
+                        min_positive_view_separation_degrees=min_positive_view_separation_degrees,
+                        use_inpaint_contour_prune=use_contour_prune,
+                        contour_prune_steps=contour_steps,
+                        use_deep_contour_cleanup=deep_cleanup,
+                        contour_prune_early_stop=early_stop,
+                        source_model=source_model,
                     )
                 elif action == "abr":
                     result = apply_arbitrary_boundary_refinement(
                         state,
                         min_compression,
                         tolerance_ratio,
+                        fg_refine_steps=fg_refine_steps,
+                        use_speck_governance=use_speck_gov,
+                        source_model=source_model,
                     )
                 else:
-                    result = remove_arbitrary_boundary_refinement(state)
+                    result = remove_arbitrary_boundary_refinement(
+                        state,
+                        source_model=source_model,
+                    )
 
-            self.renderer.invalidate_browser_splat_cache(result["seg_path"])
+            post_processing = result["params"]["post_processing"]
+            completion = result["params"].get("view_completion", {})
             with session.lock:
                 session.result_path = result["seg_path"]
-                session.abr_applied = action == "abr"
+                if action != "ownership":
+                    session.abr_applied = action == "abr"
+                session.diagnostics.attach(
+                    state.session.output_dir, post_processing
+                )
+            if action != "ownership":
+                self.renderer.invalidate_browser_splat_cache(result["seg_path"])
+            if result.get("background_path"):
+                self.renderer.invalidate_browser_splat_cache(result["background_path"])
+            target_scene = (
+                SCENES["Final Background"]
+                if action == "ownership"
+                else SCENE_RESULT
+            )
             self._activate_interactive_scene(
                 session,
-                SCENE_RESULT,
+                target_scene,
                 camera_state=camera_state,
             )
+            if selection_action or action in {"abr", "remove_abr"}:
+                self._set_ownership_status(
+                    session,
+                    post_processing.get("ownership"),
+                    post_processing.get("contour_prune"),
+                )
 
-            if action in {"voting", "connectivity"}:
-                geometric = result["geometric_filter"]
-                applied_method = METHOD_LABELS[result.get("voting_method", "three_state")]
-                session.handles['voting_status'].content = f"Last applied: {applied_method}, threshold {result['voting_threshold']:.2f}"
-                self._set_connectivity_status(session, geometric)
+            if action == "voting":
+                self._set_voting_status(session, completion)
+                self._set_abr_status(
+                    session, post_processing.get("boundary_compression")
+                )
+                hbg = result.get("hidden_bg_filter", {})
                 details = (
                     f"Applied voting threshold: {result['voting_threshold']:.2f}  \n"
-                    f"Foreground Gaussians: {result['final_gaussians']} / "
-                    f"{result['total_candidates']}  \n"
-                    "ABR: removed (use **Apply / update ABR** to add it again)"
+                    f"Voting passed (F0): {result.get('voting_candidates', result['final_gaussians']):,} / "
+                    f"{result['total_candidates']:,}  \n"
+                    f"Hidden-BG filter stripped: {hbg.get('removed', 0):,} -> Baseline (F1): {result['final_gaussians']:,}  \n"
+                    "Edge refinement: reset (use **Apply / update refinement** to run it again)"
                 )
-                if geometric.get('applied', False):
-                    details += (f"  \nStrong core: {geometric['strong_core_gaussians']}"
-                                f"  \nConnected growth: {geometric['connected_growth_gaussians']}"
-                                f"  \nRemoved by connectivity: {geometric['disconnected_gaussians_removed']}")
-                else:
-                    details += "  \nConnectivity not applied; current result equals Voting: Saved."
-                if geometric.get("single_view_evidence"):
-                    details += "  \nOnly the query mask is available; the result has no multi-view confirmation."
-                title = "Voting result updated" if action == "voting" else "Connectivity updated"
+                title = "Voting & hidden-BG filter updated"
+            elif action == "ownership":
+                details = session.handles["ownership_status"].content
+                title = "Background cleanup updated"
             elif action == "abr":
                 boundary = result["boundary_compression"]
+                self._set_abr_status(session, boundary)
                 details = (
-                    f"ABR minimum compression: {boundary['min_compression']:.2f}  \n"
-                    f"ABR overflow tolerance: {boundary['tolerance_ratio']:.2f}  \n"
-                    f"Compressed Gaussians: {boundary['compressed_points']} / "
-                    f"{boundary['original_points']}"
+                    f"Minimum scale ratio: {boundary['min_compression']:.2f} | "
+                    f"Overflow tolerance: {boundary['tolerance_ratio']:.2f}  \n"
+                    f"ABR compressed: {boundary['compressed_points']:,} / {boundary['original_points']:,}  \n"
+                    f"Joint fine-tune steps: {boundary.get('fg_refine_steps', 0)} | "
+                    f"Cleared specks & ghosts: {boundary.get('pruned_speck_points', 0):,}  \n"
+                    f"Final Foreground Gaussians: {result['final_gaussians']:,}"
                 )
-                title = "ABR updated"
+                title = "Foreground edge refinement updated"
             else:
+                self._set_abr_status(session, None)
                 details = (
-                    f"ABR: removed  \nForeground Gaussians: {result['final_gaussians']}"
+                    f"Edge refinement: removed  \n"
+                    f"Foreground Gaussians (Baseline F1): {result['final_gaussians']:,}"
                 )
-                title = "ABR removed"
+                title = "Restored unrefined baseline"
 
             self._set_status(
                 session,
@@ -1567,7 +1893,9 @@ class InteractiveSegmentationViewer:
             self._pause_navigation_rendering(session)
             camera_state = ViewerCameraState.capture(session.client.camera)
 
-        label = next(label for label, value in SCENES.items() if value == scene_name)
+        label = next(
+            label for label, value in SCENES.items() if value == scene_name
+        )
         self._set_status(session, f"**State:** Loading {label} 3DGS...")
         try:
             self._activate_interactive_scene(
@@ -1603,24 +1931,45 @@ class InteractiveSegmentationViewer:
         """Bind source-row visibility for browser and server without changing evidence."""
         with session.lock:
             if scene_name == SCENE_ORIGINAL:
-                selection = DisplaySelection(self.renderer.original_ply_path, description='Full original scene.')
-            elif scene_name in SCENES.values() and session.result_path is not None:
+                selection = DisplaySelection(
+                    self.renderer.original_ply_path,
+                    description="Full original scene.",
+                )
+            elif (
+                scene_name in SCENES.values()
+                and session.result_path is not None
+            ):
                 directory = Path(session.result_path).parent
-                if scene_name == SCENE_RESULT and (session.abr_applied or not (directory / 'selection.npz').exists()):
-                    # Preserve ABR geometry and support old results without row identities.
-                    selection = DisplaySelection(Path(session.result_path).resolve(),
-                                                 description='Final foreground, including current ABR scales if applied.')
+                if scene_name == "abr_before":
+                    state = session.postprocess_state
+                    if not session.abr_applied or state is None:
+                        raise ValueError(
+                            "Apply edge refinement to view the baseline comparison"
+                        )
+                    selection = DisplaySelection(
+                        state.resolve_baseline_path().resolve(),
+                        description="Unrefined baseline foreground (F1) with original scales and opacities.",
+                    )
+                elif scene_name == SCENE_RESULT and (
+                    session.abr_applied
+                    or not (directory / "selection.npz").exists()
+                ):
+                    selection = DisplaySelection(
+                        Path(session.result_path).resolve(),
+                        description="Final foreground, including refined boundary scales and opacities.",
+                    )
                 else:
                     selection = diagnostic_selection(directory, scene_name)
                     if selection.source_path != self.renderer.original_ply_path:
-                        raise ValueError('This result belongs to a different original scene')
+                        raise ValueError(
+                            "This result belongs to a different original scene"
+                        )
             else:
                 raise ValueError(f"Unknown or unavailable scene: {scene_name}")
             self._pause_navigation_rendering(session)
 
         previous_selection = session.display_selection
         try:
-            # Validate/load once on switching; workers carry per-client selections.
             count = self.renderer.prepare_selection(selection)
             session.display_selection = selection
             if self._uses_browser_splats(session.navigation_renderer):
@@ -1631,7 +1980,9 @@ class InteractiveSegmentationViewer:
         if session.worker is not None:
             session.worker.set_selection(selection)
         if session.diagnostics is not None:
-            session.diagnostics.details.content = f'Gaussians: {count:,}  \n{selection.description}'
+            session.diagnostics.details.content = (
+                f"Gaussians: {count:,}  \n{selection.description}"
+            )
 
         if camera_state is not None:
             camera = session.client.camera
@@ -1658,8 +2009,15 @@ class InteractiveSegmentationViewer:
     def _change_up_axis(self, session: ClientSession, axis: str) -> None:
         """Rotate one model map while keeping Viewer navigation +Z-up."""
         with session.lock:
-            if (not session.camera_ready or session.frozen or session.busy
-                    or (session.planning is not None and session.planning.inspecting)):
+            if (
+                not session.camera_ready
+                or session.frozen
+                or session.busy
+                or (
+                    session.planning is not None
+                    and session.planning.inspecting
+                )
+            ):
                 session.handles["up_axis"].value = session.up_axis
                 return
             if axis == session.up_axis:
@@ -1667,7 +2025,9 @@ class InteractiveSegmentationViewer:
             next_transform = session.scene_transform.with_model_up_axis(axis)
             session.up_axis = axis
             session.scene_transform = next_transform
-            uses_browser_splats = self._uses_browser_splats(session.navigation_renderer)
+            uses_browser_splats = self._uses_browser_splats(
+                session.navigation_renderer
+            )
             if uses_browser_splats:
                 session.settled_image_visible = False
             if session.map_frame is None:
@@ -1706,11 +2066,18 @@ class InteractiveSegmentationViewer:
         """Keep browser and server navigation backgrounds synchronized."""
         background_rgb = _background_rgb(color)
         with session.lock:
-            if (not session.camera_ready or session.frozen or session.busy
-                    or (session.planning is not None and session.planning.inspecting)):
-                session.handles[
-                    "background_color"
-                ].value = session.background_color.capitalize()
+            if (
+                not session.camera_ready
+                or session.frozen
+                or session.busy
+                or (
+                    session.planning is not None
+                    and session.planning.inspecting
+                )
+            ):
+                session.handles["background_color"].value = (
+                    session.background_color.capitalize()
+                )
                 return
             if color == session.background_color:
                 return
@@ -1750,28 +2117,45 @@ class InteractiveSegmentationViewer:
         session.handles["background_color"].disabled = disabled
         if session.diagnostics is not None:
             session.diagnostics.sync()
-        InteractiveSegmentationViewer._sync_completion_controls_unlocked(session)
+        InteractiveSegmentationViewer._sync_completion_controls_unlocked(
+            session
+        )
         if session.planning is not None:
             session.planning.sync()
 
     @staticmethod
     def _sync_completion_controls_unlocked(session: ClientSession) -> None:
-        """Preserve user DINO choices while completion or workers are inactive."""
+        """Preserve user DINO and curation choices while completion is inactive."""
         handles = session.handles
-        building = handles["segmentation_preset"].value.startswith("Large building")
+        building = handles["segmentation_preset"].value.startswith(
+            "Large building"
+        )
         completion_enabled = bool(handles["enable_completion"].value)
+        dino_enabled = bool(handles["use_dino_local_positive_gate"].value)
         handles["segmentation_preset"].disabled = session.busy
         handles["enable_completion"].disabled = session.busy or building
         handles["completion_views"].disabled = (
+            session.busy or building or not completion_enabled
+        )
+        handles["use_view_curation"].disabled = (
             session.busy or building or not completion_enabled
         )
         handles["use_dino_local_positive_gate"].disabled = (
             session.busy or not completion_enabled
         )
         handles["dino_local_positive_threshold"].disabled = (
-            session.busy
-            or not completion_enabled
-            or not bool(handles["use_dino_local_positive_gate"].value)
+            session.busy or not completion_enabled or not dino_enabled
+        )
+        handles["dino_negative_exempt_threshold"].disabled = (
+            session.busy or not completion_enabled or not dino_enabled
+        )
+        prune_on = bool(handles["use_inpaint_contour_prune"].value)
+        handles["contour_prune_steps"].disabled = session.busy or not prune_on
+        handles["use_deep_contour_cleanup"].disabled = (
+            session.busy or not prune_on
+        )
+        handles["contour_prune_early_stop"].disabled = (
+            session.busy or not prune_on
         )
 
     def _set_status(self, session: ClientSession, content: str) -> None:

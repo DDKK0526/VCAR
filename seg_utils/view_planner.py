@@ -45,6 +45,13 @@ def _look_at_world_to_camera(
 
 
 FACE_ORDER = ("front", "right", "top", "back", "left", "bottom")
+# Truncated six-face endpoint matching frame 25 of the legacy 32-frame grid
+# (sixface_left_bottom_0025, ~2.9 deg past left toward bottom). Views beyond
+# this coordinate sit below -15 deg elevation and are unconditionally dropped
+# by artifact-aware view curation.
+SIX_FACE_TRUNCATED_END_COORDINATE = (
+    25.0 * float(len(FACE_ORDER) - 1) / 31.0
+)
 
 
 def _transport_up(previous_forward: np.ndarray, forward: np.ndarray, up: np.ndarray) -> np.ndarray:
@@ -289,15 +296,19 @@ def generate_adaptive_completion_views(
     ray_profile: QueryRayProfile,
     query_camera: CameraSpec,
     coarse_xyz: np.ndarray,
-    total_sam_frames: int = 32,
+    total_sam_frames: int = 26,
     planning_config: ArbitraryViewConfig | None = None,
+    *,
+    include_bottom_leg: bool = False,
 ) -> AdaptiveViewPlan:
     """Generate a continuous front/right/top/back/left/bottom camera path.
 
-    ``total_sam_frames`` includes the unchanged query frame. The samples are
-    distributed uniformly over the five arcs connecting the six semantic
-    faces. The returned tuple therefore contains thirty-one virtual cameras at
-    the default setting.
+    ``total_sam_frames`` includes the unchanged query frame. By default
+    (``include_bottom_leg=False``), samples run from ``front`` to
+    ``sixface_left_bottom_0025`` (omitting the steep bottom-tail views below
+    -15 deg elevation), yielding twenty-five virtual cameras at the default
+    setting of 26 SAM frames. Set ``include_bottom_leg=True`` for the legacy
+    full five-arc traversal.
     """
     config = planning_config or ArbitraryViewConfig()
     config.validate()
@@ -448,9 +459,14 @@ def generate_adaptive_completion_views(
     previous_forward = query_camera.world_to_camera[2, :3].copy()
     previous_up = -query_camera.world_to_camera[1, :3].copy()
     if total_sam_frames:
+        path_end = (
+            float(len(FACE_ORDER) - 1)
+            if include_bottom_leg
+            else SIX_FACE_TRUNCATED_END_COORDINATE
+        )
         path_coordinates = np.linspace(
             0.0,
-            float(len(FACE_ORDER) - 1),
+            path_end,
             total_sam_frames,
             dtype=np.float32,
         )

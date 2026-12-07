@@ -17,8 +17,8 @@ env/
 !.env.example
 
 # Third-party repositories installed from upstream
-sam3/
-gaussiansplatting/
+/sam3
+/gaussiansplatting
 
 # Generated results and separately distributed datasets
 outputs/
