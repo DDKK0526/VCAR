@@ -58,7 +58,7 @@ python seg_interactive_viewer.py \
 
 DINO foreground checking is enabled by default and looks for weights in `./checkpoints/dinov3-vitl16-pretrain-lvd1689m`. To use another location, pass `--dino-model-path` (or set `VCAR_DINOV3_MODEL_PATH`), or turn off **DINO foreground check** in the interface; the remaining pipeline does not require DINO.
 
-Open **[http://localhost:8080](http://localhost:8080)** to choose a view, annotate the target and run segmentation.
+Open [http://localhost:8080](http://localhost:8080) to choose a view, annotate the target and run segmentation.
 
 Two segmentation presets are available (frame counts include Query):
 
@@ -113,7 +113,7 @@ export PYTHONPATH="$PWD:$PWD/gaussiansplatting:${PYTHONPATH:-}"
 python seg_iter_gradio.py
 ```
 
-Open **http://localhost:7860**, enter the model and source paths, select a training view, annotate, and run the two-round segmentation. Optional voting, outlier filtering and ABR controls remain available. Results are saved under the model directory, and `segment.ply` represents the latest foreground result.
+Open [http://localhost:7860](http://localhost:7860), enter the model and source paths, select a training view, annotate, and run the two-round segmentation. Optional voting, outlier filtering and ABR controls remain available. Results are saved under the model directory, and `segment.ply` represents the latest foreground result.
 
 ## Benchmark reproduction
 

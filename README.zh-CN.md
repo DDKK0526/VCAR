@@ -58,7 +58,7 @@ python seg_interactive_viewer.py \
 
 DINO 前景检查默认开启，程序默认从 `./checkpoints/dinov3-vitl16-pretrain-lvd1689m` 加载权重。若权重位于其他目录，可通过 `--dino-model-path`（或环境变量 `VCAR_DINOV3_MODEL_PATH`）指定；若不需要 DINO，可在界面中关闭 **DINO foreground check**，其余流程不依赖 DINO
 
-打开 **[http://localhost:8080](http://localhost:8080)**，选择视角、标注目标并运行分割
+打开 [http://localhost:8080](http://localhost:8080)，选择视角、标注目标并运行分割
 
 提供两种分割预设（以下视角数均包含 Query）：
 
@@ -113,7 +113,7 @@ export PYTHONPATH="$PWD:$PWD/gaussiansplatting:${PYTHONPATH:-}"
 python seg_iter_gradio.py
 ```
 
-打开 **http://localhost:7860**，填写模型与源场景路径，选择训练视图、标注目标并运行两轮分割。可继续使用投票阈值调整、离群过滤和 ABR。结果保存在模型目录下，`segment.ply` 始终代表最新前景结果
+打开 [http://localhost:7860](http://localhost:7860)，填写模型与源场景路径，选择训练视图、标注目标并运行两轮分割。可继续使用投票阈值调整、离群过滤和 ABR。结果保存在模型目录下，`segment.ply` 始终代表最新前景结果
 
 ## 基准复现
 
