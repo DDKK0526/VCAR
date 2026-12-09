@@ -33,7 +33,12 @@ import torch
 
 from seg_utils.camera_types import CameraSpec
 from seg_utils.dino_gate import ThreeZoneMask
-from seg_utils.render_utils import _render_pixel_contributions
+from seg_utils.render_utils import (
+    FRUSTUM_CULL_MIN_GAUSSIANS,
+    PreparedSceneArrays,
+    _render_pixel_contributions,
+    frustum_visible_mask,
+)
 from seg_utils.view_curation import (
     DEFAULT_TRAIN_MAX_DIM,
     get_observation_camera,
@@ -99,6 +104,8 @@ def render_depth_and_alpha(
     model: Any,
     row_ids: np.ndarray,
     camera: CameraSpec,
+    *,
+    prepared: PreparedSceneArrays | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Render expected depth and alpha for a subset of Gaussians via gsplat ED."""
     h, w = camera.height, camera.width
@@ -108,29 +115,48 @@ def render_depth_and_alpha(
             np.zeros((h, w), dtype=np.float32),
         )
 
-    device = model.get_xyz.device
-    idx = torch.as_tensor(row_ids, dtype=torch.long, device=device)
-    xyz = model.get_xyz.detach()[idx].float()
-    rot = model.get_rotation.detach()[idx].float()
-    scales = model.get_scaling.detach()[idx].float()
-    opacities = model.get_opacity.detach()[idx].reshape(-1).float()
-    dummy = torch.zeros((len(idx), 1), dtype=torch.float32, device=device)
-
-    W = torch.as_tensor(camera.world_to_camera, dtype=torch.float32, device=device)[None]
-    K = torch.as_tensor(camera.intrinsics, dtype=torch.float32, device=device)[None]
+    scene = prepared if prepared is not None else PreparedSceneArrays.from_model(model)
+    device = scene.xyz.device
+    W = torch.as_tensor(camera.world_to_camera, dtype=torch.float32, device=device)
+    K = torch.as_tensor(camera.intrinsics, dtype=torch.float32, device=device)
     with torch.no_grad():
+        idx = torch.as_tensor(row_ids, dtype=torch.long, device=device)
+        if len(idx) > FRUSTUM_CULL_MIN_GAUSSIANS:
+            vis = scene.alive[idx] & frustum_visible_mask(
+                scene.xyz[idx],
+                scene.scales_max[idx],
+                W,
+                K,
+                w,
+                h,
+                camera.znear,
+                camera.zfar,
+            )
+            idx = idx[vis]
+            if len(idx) == 0:
+                return (
+                    np.full((h, w), np.inf, dtype=np.float32),
+                    np.zeros((h, w), dtype=np.float32),
+                )
+        xyz = scene.xyz[idx]
+        rot = scene.rot[idx]
+        scales = scene.scales[idx]
+        opacities = scene.opacity[idx]
+        dummy = torch.zeros((len(idx), 1), dtype=torch.float32, device=device)
+
         depth_t, alpha_t, _ = rasterization(
             xyz,
             rot,
             scales,
             opacities,
             dummy,
-            W,
-            K,
+            W[None],
+            K[None],
             w,
             h,
             near_plane=camera.znear,
             far_plane=camera.zfar,
+            packed=True,
             render_mode="ED",
         )
     depth = depth_t[0, ..., 0].cpu().numpy().astype(np.float32)
@@ -142,30 +168,54 @@ def render_domain_fg_prob(
     domain_model: Any,
     fg_mask_domain: np.ndarray,
     camera: CameraSpec,
+    *,
+    prepared: PreparedSceneArrays | None = None,
 ) -> np.ndarray:
     """Render semantic foreground probability in a given model domain."""
-    device = domain_model.get_xyz.device
-    xyz = domain_model.get_xyz.detach().float()
-    rot = domain_model.get_rotation.detach().float()
-    scales = domain_model.get_scaling.detach().float()
-    opacities = domain_model.get_opacity.detach().reshape(-1).float()
-    labels = torch.as_tensor(fg_mask_domain, dtype=torch.float32, device=device)[:, None]
-
-    W = torch.as_tensor(camera.world_to_camera, dtype=torch.float32, device=device)[None]
-    K = torch.as_tensor(camera.intrinsics, dtype=torch.float32, device=device)[None]
+    scene = prepared if prepared is not None else PreparedSceneArrays.from_model(domain_model)
+    device = scene.xyz.device
+    W = torch.as_tensor(camera.world_to_camera, dtype=torch.float32, device=device)
+    K = torch.as_tensor(camera.intrinsics, dtype=torch.float32, device=device)
     with torch.no_grad():
+        labels = torch.as_tensor(fg_mask_domain, dtype=torch.float32, device=device)[:, None]
+        if len(scene.xyz) > FRUSTUM_CULL_MIN_GAUSSIANS:
+            vis_mask = scene.alive & frustum_visible_mask(
+                scene.xyz,
+                scene.scales_max,
+                W,
+                K,
+                camera.width,
+                camera.height,
+                camera.znear,
+                camera.zfar,
+            )
+            vis_idx = torch.nonzero(vis_mask, as_tuple=False).reshape(-1)
+            if len(vis_idx) == 0:
+                return np.zeros((camera.height, camera.width), dtype=np.float32)
+            xyz = scene.xyz[vis_idx]
+            rot = scene.rot[vis_idx]
+            scales = scene.scales[vis_idx]
+            opacities = scene.opacity[vis_idx]
+            labels_v = labels[vis_idx]
+        else:
+            xyz = scene.xyz
+            rot = scene.rot
+            scales = scene.scales
+            opacities = scene.opacity
+            labels_v = labels
         pix, _, _ = rasterization(
             xyz,
             rot,
             scales,
             opacities,
-            labels,
-            W,
-            K,
+            labels_v,
+            W[None],
+            K[None],
             camera.width,
             camera.height,
             near_plane=camera.znear,
             far_plane=camera.zfar,
+            packed=True,
         )
     return pix[0, ..., 0].clamp(0.0, 1.0).cpu().numpy().astype(np.float32)
 
@@ -181,14 +231,22 @@ def compute_domain_occlusion(
     fg_alpha_min: float = 0.15,
     occ_alpha_min: float = 0.40,
     prob_ratio_max: float = 0.35,
+    prepared: PreparedSceneArrays | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Identify pixels where non-foreground geometry in domain_model occludes the foreground."""
-    std_depth, std_alpha = render_depth_and_alpha(domain_model, fg_ids_domain, camera)
+    scene = prepared if prepared is not None else PreparedSceneArrays.from_model(domain_model)
+    std_depth, std_alpha = render_depth_and_alpha(
+        domain_model, fg_ids_domain, camera, prepared=scene
+    )
     if len(bg_ids_domain) == 0:
         return np.zeros_like(std_alpha, dtype=bool), std_alpha, std_depth
 
-    occ_depth, occ_alpha = render_depth_and_alpha(domain_model, bg_ids_domain, camera)
-    dom_prob = render_domain_fg_prob(domain_model, fg_mask_domain, camera)
+    occ_depth, occ_alpha = render_depth_and_alpha(
+        domain_model, bg_ids_domain, camera, prepared=scene
+    )
+    dom_prob = render_domain_fg_prob(
+        domain_model, fg_mask_domain, camera, prepared=scene
+    )
     margin = max(0.01 * float(support_radius), 1e-3)
 
     occluded = (
@@ -250,6 +308,8 @@ def filter_hidden_background(
         scaled_views.append((is_q, cam, tz))
 
     num_fit = len(scaled_views)
+    prepared_full = PreparedSceneArrays.from_model(full_model)
+    prepared_coarse = PreparedSceneArrays.from_model(coarse_model)
     # Full-scene legitimate foreground evidence across fit views (computed once).
     all_full_in = np.zeros(initial_count, dtype=np.float32)
     q_full_vis = np.zeros(initial_count, dtype=np.float32)
@@ -258,12 +318,16 @@ def filter_hidden_background(
         if is_q:
             ones = np.ones((cam.height, cam.width), dtype=np.float32)
             w_f = np.stack([allowed, ones], axis=-1)
-            c_f = _render_pixel_contributions(full_model, cam, w_f).detach().cpu().numpy()
+            c_f = _render_pixel_contributions(
+                full_model, cam, w_f, prepared=prepared_full
+            ).detach().cpu().numpy()
             all_full_in += c_f[cur_ids, 0]
             q_full_vis = c_f[cur_ids, 1]
         else:
             w_f = allowed[..., None]
-            c_f = _render_pixel_contributions(full_model, cam, w_f).detach().cpu().numpy()
+            c_f = _render_pixel_contributions(
+                full_model, cam, w_f, prepared=prepared_full
+            ).detach().cpu().numpy()
             all_full_in += c_f[cur_ids, 0]
 
     # Single standalone foreground render pass with domain-occlusion-exempt negative masks.
@@ -271,6 +335,7 @@ def filter_hidden_background(
     coarse_fg_mask[cur_pool] = True
     coarse_bg_ids = np.flatnonzero(~coarse_fg_mask)
     fg_sub = SubsetGaussianView(full_model, cur_ids)
+    prepared_fg = PreparedSceneArrays.from_model(fg_sub)
 
     v_std_in = np.zeros((initial_count, num_fit), dtype=np.float32)
     v_std_out = np.zeros((initial_count, num_fit), dtype=np.float32)
@@ -290,11 +355,12 @@ def filter_hidden_background(
                 coarse_fg_mask,
                 cam,
                 support_radius,
+                prepared=prepared_coarse,
             )
             neg_eff = (tz.negative & ~occ).astype(np.float32)
         ones = np.ones((cam.height, cam.width), dtype=np.float32)
         w_std = np.stack([allowed, neg_eff, ones], axis=-1)
-        c_std = _render_pixel_contributions(fg_sub, cam, w_std).detach().cpu().numpy()
+        c_std = _render_pixel_contributions(fg_sub, cam, w_std, prepared=prepared_fg).detach().cpu().numpy()
         v_std_in[:, vi] = c_std[:, 0]
         v_std_out[:, vi] = c_std[:, 1]
         v_std_vis[:, vi] = c_std[:, 2]

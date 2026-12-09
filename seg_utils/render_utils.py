@@ -260,10 +260,103 @@ def mask_render_evidence(gaussians, camera_spec, mask, max_dimension=1024):
     )
 
 
-def _render_pixel_contributions(gaussians, camera_spec, pixel_weights):
+FRUSTUM_CULL_MIN_GAUSSIANS = 65536
+
+
+class PreparedSceneArrays:
+    """Precomputed detached float32 Gaussian arrays to avoid repeated activation overhead.
+
+    Accessing ``model.get_scaling``, ``model.get_rotation``, and ``model.get_opacity``
+    re-evaluates ``exp``/``normalize``/``sigmoid`` over all scene Gaussians on every call.
+    Create one ``PreparedSceneArrays.from_model(model)`` outside per-view loops and pass it
+    to rendering and occlusion helpers.
+    """
+
+    __slots__ = ("xyz", "rot", "scales", "scales_max", "opacity", "alive")
+
+    def __init__(
+        self,
+        xyz: torch.Tensor,
+        rot: torch.Tensor,
+        scales: torch.Tensor,
+        scales_max: torch.Tensor,
+        opacity: torch.Tensor,
+    ) -> None:
+        self.xyz = xyz
+        self.rot = rot
+        self.scales = scales
+        self.scales_max = scales_max
+        self.opacity = opacity
+        self.alive = opacity > 0.0
+
+    @classmethod
+    def from_model(cls, model) -> "PreparedSceneArrays":
+        def _det(tensor: torch.Tensor) -> torch.Tensor:
+            out = tensor.detach().float()
+            return out.clone() if torch.is_inference(out) else out
+
+        with torch.no_grad():
+            xyz = _det(model.get_xyz)
+            rot = _det(model.get_rotation)
+            scales = _det(model.get_scaling)
+            scales_max = scales.max(dim=-1).values
+            opacity = _det(model.get_opacity).reshape(-1)
+        return cls(xyz, rot, scales, scales_max, opacity)
+
+    def with_hidden_indices(self, hidden_indices) -> "PreparedSceneArrays":
+        """Share geometry/scales/rotations while zeroing opacity on hidden rows."""
+        opacity = self.opacity.clone()
+        if len(hidden_indices) > 0:
+            idx_t = torch.as_tensor(hidden_indices, dtype=torch.long, device=opacity.device)
+            opacity[idx_t] = 0.0
+        return PreparedSceneArrays(self.xyz, self.rot, self.scales, self.scales_max, opacity)
+
+
+@torch.no_grad()
+def frustum_visible_mask(
+    xyz: torch.Tensor,
+    scales_max: torch.Tensor,
+    w2c: torch.Tensor,
+    K: torch.Tensor,
+    width: int,
+    height: int,
+    znear: float,
+    zfar: float,
+    margin: float = 32.0,
+) -> torch.Tensor:
+    """Conservative 3D frustum test accounting for projected 3.5-sigma Gaussian extent."""
+    R = w2c[:3, :3]
+    t = w2c[:3, 3]
+    p_cam = xyz @ R.T + t
+    z = p_cam[:, 2]
+    fx = float(K[0, 0].item())
+    fy = float(K[1, 1].item())
+    cx = float(K[0, 2].item())
+    cy = float(K[1, 2].item())
+    z_safe = z.clamp(min=1e-4)
+    u = fx * (p_cam[:, 0] / z_safe) + cx
+    v = fy * (p_cam[:, 1] / z_safe) + cy
+    rad = (3.5 * scales_max * max(fx, fy) / z_safe).clamp(min=24.0, max=512.0) + margin
+    return (
+        (z > float(znear))
+        & (z < float(zfar))
+        & (u >= -rad)
+        & (u <= float(width) + rad)
+        & (v >= -rad)
+        & (v <= float(height) + rad)
+    )
+
+
+def _render_pixel_contributions(
+    gaussians,
+    camera_spec,
+    pixel_weights,
+    *,
+    prepared: PreparedSceneArrays | None = None,
+):
     """Integrate fixed image channels without modifying any model gradients."""
     height, width, channels = pixel_weights.shape
-    device = gaussians.get_xyz.device
+    device = gaussians.get_xyz.device if prepared is None else prepared.xyz.device
     # Some callers run inference_mode; saved tensors for the color backward
     # must be normal tensors even when the model was loaded in that context.
     with torch.inference_mode(False), torch.enable_grad():
@@ -271,17 +364,56 @@ def _render_pixel_contributions(gaussians, camera_spec, pixel_weights):
             tensor = tensor.detach()
             return tensor.clone() if torch.is_inference(tensor) else tensor
 
-        means = fixed(gaussians.get_xyz)
-        colors = torch.zeros((len(means), channels), device=device, requires_grad=True)
-        intrinsics = np.array(camera_spec.intrinsics, copy=True)
+        if prepared is not None:
+            means = fixed(prepared.xyz)
+            rot = fixed(prepared.rot)
+            scales = fixed(prepared.scales)
+            scales_max = fixed(prepared.scales_max)
+            opacity = fixed(prepared.opacity)
+            alive = prepared.alive
+        else:
+            means = fixed(gaussians.get_xyz).float()
+            rot = fixed(gaussians.get_rotation).float()
+            scales = fixed(gaussians.get_scaling).float()
+            scales_max = scales.max(dim=-1).values
+            opacity = fixed(gaussians.get_opacity).reshape(-1).float()
+            alive = opacity > 0.0
+
+        n_total = len(means)
+        intrinsics = np.array(camera_spec.intrinsics, dtype=np.float32, copy=True)
         intrinsics[0] *= width / camera_spec.width
         intrinsics[1] *= height / camera_spec.height
+        W = torch.as_tensor(camera_spec.world_to_camera, dtype=torch.float32, device=device)
+        K = torch.as_tensor(intrinsics, dtype=torch.float32, device=device)
+
+        if n_total > FRUSTUM_CULL_MIN_GAUSSIANS:
+            vis_mask = alive & frustum_visible_mask(
+                means, scales_max, W, K, width, height, camera_spec.znear, camera_spec.zfar
+            )
+            vis_idx = torch.nonzero(vis_mask, as_tuple=False).reshape(-1)
+            if len(vis_idx) == 0:
+                return torch.zeros((n_total, channels), dtype=torch.float32, device=device)
+            colors = torch.zeros(
+                (len(vis_idx), channels), dtype=torch.float32, device=device, requires_grad=True
+            )
+            pixels, _, _ = rasterization(
+                means[vis_idx], rot[vis_idx], scales[vis_idx], opacity[vis_idx], colors,
+                W[None], K[None], width, height,
+                near_plane=camera_spec.znear, far_plane=camera_spec.zfar,
+                packed=True,
+            )
+            objective = (pixels[0] * torch.as_tensor(pixel_weights, dtype=colors.dtype, device=device)).sum()
+            sub_contrib, = torch.autograd.grad(objective, colors)
+            out = torch.zeros((n_total, channels), dtype=torch.float32, device=device)
+            out[vis_idx] = sub_contrib.detach().clamp_min_(0)
+            return out
+
+        colors = torch.zeros((n_total, channels), dtype=torch.float32, device=device, requires_grad=True)
         pixels, _, _ = rasterization(
-            means, fixed(gaussians.get_rotation), fixed(gaussians.get_scaling),
-            fixed(gaussians.get_opacity).reshape(-1), colors,
-            torch.tensor(camera_spec.world_to_camera, device=device)[None],
-            torch.tensor(intrinsics, device=device)[None], width, height,
+            means, rot, scales, opacity, colors,
+            W[None], K[None], width, height,
             near_plane=camera_spec.znear, far_plane=camera_spec.zfar,
+            packed=True,
         )
         objective = (pixels[0] * torch.as_tensor(pixel_weights, dtype=colors.dtype, device=device)).sum()
         contributions, = torch.autograd.grad(objective, colors)

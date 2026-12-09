@@ -1228,15 +1228,21 @@ def run_geometric_interior_peel(
         return peel_ids, info
 
     dirs = np.asarray(directions_list, dtype=np.float64)
-    fg_t = torch.as_tensor(fg, dtype=torch.long, device=model.get_xyz.device)
-    hidden_model = OpacityMaskedModel(model, fg_t)
+    from seg_utils.render_utils import PreparedSceneArrays
+
+    prepared_model = PreparedSceneArrays.from_model(model)
+    prepared_hidden = prepared_model.with_hidden_indices(fg)
     n_c = len(coarse)
     n_v = len(scaled_cams)
     before = np.empty((n_c, n_v, 2), dtype=np.float32)
     after = np.empty((n_c, n_v, 2), dtype=np.float32)
     for vi, (cam_s, w_img) in enumerate(zip(scaled_cams, weights_list)):
-        b_all = _render_pixel_contributions(model, cam_s, w_img).detach().cpu().numpy()
-        a_all = _render_pixel_contributions(hidden_model, cam_s, w_img).detach().cpu().numpy()
+        b_all = _render_pixel_contributions(
+            model, cam_s, w_img, prepared=prepared_model
+        ).detach().cpu().numpy()
+        a_all = _render_pixel_contributions(
+            model, cam_s, w_img, prepared=prepared_hidden
+        ).detach().cpu().numpy()
         before[:, vi, :] = b_all[coarse]
         after[:, vi, :] = a_all[coarse]
 

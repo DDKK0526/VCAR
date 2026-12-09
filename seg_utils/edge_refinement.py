@@ -39,7 +39,7 @@ from seg_utils.boundary_compression import compute_boundary_compression_axes
 from seg_utils.camera_types import CameraSpec
 from seg_utils.dino_gate import ThreeZoneMask
 from seg_utils.hidden_bg_filter import SubsetGaussianView, compute_domain_occlusion
-from seg_utils.render_utils import _render_pixel_contributions
+from seg_utils.render_utils import PreparedSceneArrays, _render_pixel_contributions
 from seg_utils.view_curation import (
     DEFAULT_TRAIN_MAX_DIM,
     get_observation_camera,
@@ -146,6 +146,7 @@ def apply_domain_abr(
     min_compression: float = 0.4,
     tolerance_ratio: float = 0.7,
     max_dimension: int = DEFAULT_TRAIN_MAX_DIM,
+    occlusion_cache: dict[str, np.ndarray] | None = None,
 ) -> tuple[ForegroundAsset, dict[str, Any]]:
     """Apply axis-attributed boundary compression with domain-aligned occlusion exemptions."""
     t0 = perf_counter()
@@ -166,6 +167,12 @@ def apply_domain_abr(
 
     full_fg_mask, full_bg_ids, coarse_fg_mask, coarse_bg_ids = prepare_domain_arrays(
         full_model, coarse_model, fg_pool_idx, fg_ids
+    )
+    prepared_full = PreparedSceneArrays.from_model(full_model)
+    prepared_coarse = (
+        PreparedSceneArrays.from_model(coarse_model)
+        if coarse_model is not None
+        else None
     )
     sub = SubsetGaussianView(full_model, fg_ids)
 
@@ -193,23 +200,35 @@ def apply_domain_abr(
                 near_plane=cam.znear,
                 far_plane=cam.zfar,
             )
-            if (
-                obs.camera_id == query_camera_id
-                or coarse_model is None
-                or fg_pool_idx is None
-            ):
-                occluded, _, _ = compute_domain_occlusion(
-                    full_model, fg_ids, full_bg_ids, full_fg_mask, cam, support_radius
-                )
+            if occlusion_cache is not None and obs.camera_id in occlusion_cache:
+                occluded = occlusion_cache[obs.camera_id]
             else:
-                occluded, _, _ = compute_domain_occlusion(
-                    coarse_model,
-                    fg_pool_idx,
-                    coarse_bg_ids,
-                    coarse_fg_mask,
-                    cam,
-                    support_radius,
-                )
+                if (
+                    obs.camera_id == query_camera_id
+                    or coarse_model is None
+                    or fg_pool_idx is None
+                ):
+                    occluded, _, _ = compute_domain_occlusion(
+                        full_model,
+                        fg_ids,
+                        full_bg_ids,
+                        full_fg_mask,
+                        cam,
+                        support_radius,
+                        prepared=prepared_full,
+                    )
+                else:
+                    occluded, _, _ = compute_domain_occlusion(
+                        coarse_model,
+                        fg_pool_idx,
+                        coarse_bg_ids,
+                        coarse_fg_mask,
+                        cam,
+                        support_radius,
+                        prepared=prepared_coarse,
+                    )
+                if occlusion_cache is not None:
+                    occlusion_cache[obs.camera_id] = occluded
 
             tz_s = masks_by_id[obs.camera_id].resize(cam.width, cam.height)
             allowed = tz_s.allowed_foreground | occluded
@@ -271,6 +290,7 @@ def refine_foreground_edges(
     steps: int = 40,
     max_dimension: int = DEFAULT_TRAIN_MAX_DIM,
     speck_governance: bool = True,
+    occlusion_cache: dict[str, np.ndarray] | None = None,
 ) -> tuple[ForegroundAsset, dict[str, Any]]:
     """Run domain-aligned joint boundary fine-tuning and scale-collapse speck cleanup."""
     fg_ids = np.asarray(fg_ids, dtype=np.int64)
@@ -328,6 +348,9 @@ def refine_foreground_edges(
     full_fg_mask, full_bg_ids, coarse_fg_mask, coarse_bg_ids = prepare_domain_arrays(
         full_model, coarse_model, fg_pool_idx, fg_ids
     )
+    prepared_full = None
+    prepared_coarse = None
+    prepared_sub_orig = PreparedSceneArrays.from_model(sub_orig)
     base_asset = ForegroundAsset(fg_ids, np.empty(0, dtype=np.int64))
 
     in_mass = np.zeros(len(fg_ids), dtype=np.float32)
@@ -345,19 +368,35 @@ def refine_foreground_edges(
         _, ref_rgb_f, ref_alpha_f = render_standalone_foreground(
             full_model, base_asset, cam, bg_value=1.0
         )
-        if is_q or coarse_model is None or fg_pool_idx is None:
-            occluded, _, _ = compute_domain_occlusion(
-                full_model, fg_ids, full_bg_ids, full_fg_mask, cam, support_radius
-            )
+        if occlusion_cache is not None and obs.camera_id in occlusion_cache:
+            occluded = occlusion_cache[obs.camera_id]
         else:
-            occluded, _, _ = compute_domain_occlusion(
-                coarse_model,
-                fg_pool_idx,
-                coarse_bg_ids,
-                coarse_fg_mask,
-                cam,
-                support_radius,
-            )
+            if is_q or coarse_model is None or fg_pool_idx is None:
+                if prepared_full is None:
+                    prepared_full = PreparedSceneArrays.from_model(full_model)
+                occluded, _, _ = compute_domain_occlusion(
+                    full_model,
+                    fg_ids,
+                    full_bg_ids,
+                    full_fg_mask,
+                    cam,
+                    support_radius,
+                    prepared=prepared_full,
+                )
+            else:
+                if prepared_coarse is None:
+                    prepared_coarse = PreparedSceneArrays.from_model(coarse_model)
+                occluded, _, _ = compute_domain_occlusion(
+                    coarse_model,
+                    fg_pool_idx,
+                    coarse_bg_ids,
+                    coarse_fg_mask,
+                    cam,
+                    support_radius,
+                    prepared=prepared_coarse,
+                )
+            if occlusion_cache is not None:
+                occlusion_cache[obs.camera_id] = occluded
 
         anchor_fg = tz.allowed_foreground
         neg_mask = tz.negative & ~occluded
@@ -375,7 +414,7 @@ def refine_foreground_edges(
             [anchor_fg.astype(np.float32), neg_mask.astype(np.float32)], axis=-1
         )
         contrib = (
-            _render_pixel_contributions(sub_orig, cam, weights).detach().cpu().numpy()
+            _render_pixel_contributions(sub_orig, cam, weights, prepared=prepared_sub_orig).detach().cpu().numpy()
         )
         v_in, v_out = contrib[:, 0], contrib[:, 1]
         in_mass += v_in

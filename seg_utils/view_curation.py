@@ -30,6 +30,11 @@ import torch
 
 from seg_utils.camera_types import CameraSpec
 from seg_utils.dino_gate import ThreeZoneMask
+from seg_utils.render_utils import (
+    FRUSTUM_CULL_MIN_GAUSSIANS,
+    PreparedSceneArrays,
+    frustum_visible_mask,
+)
 
 
 DEFAULT_DIAG_MAX_DIM = 512
@@ -98,16 +103,19 @@ def _render_subset_alpha(
     model: Any,
     row_indices: np.ndarray,
     camera: CameraSpec,
+    *,
+    prepared: PreparedSceneArrays | None = None,
 ) -> np.ndarray:
     """Render standalone alpha silhouette for a subset of model rows."""
     if len(row_indices) == 0:
         return np.zeros((camera.height, camera.width), dtype=np.float32)
-    device = model.get_xyz.device
+    scene = prepared if prepared is not None else PreparedSceneArrays.from_model(model)
+    device = scene.xyz.device
     idx = torch.as_tensor(row_indices, dtype=torch.long, device=device)
-    xyz = model.get_xyz.detach()[idx].float()
-    quats = model.get_rotation.detach()[idx].float()
-    scales = model.get_scaling.detach()[idx].float()
-    opacities = model.get_opacity.detach()[idx].reshape(-1).float()
+    xyz = scene.xyz[idx]
+    quats = scene.rot[idx]
+    scales = scene.scales[idx]
+    opacities = scene.opacity[idx]
     colors = torch.ones((len(idx), 1), dtype=torch.float32, device=device)
     W = torch.as_tensor(camera.world_to_camera, dtype=torch.float32, device=device)[None]
     K = torch.as_tensor(camera.intrinsics, dtype=torch.float32, device=device)[None]
@@ -124,37 +132,66 @@ def _render_subset_alpha(
             camera.height,
             near_plane=camera.znear,
             far_plane=camera.zfar,
+            packed=True,
         )
     return alphas[0, ..., 0].clamp(0.0, 1.0).cpu().numpy().astype(np.float32)
 
 
 def _render_label_probability(
     model: Any,
-    label_mask: np.ndarray,
+    label_mask: np.ndarray | torch.Tensor,
     camera: CameraSpec,
+    *,
+    prepared: PreparedSceneArrays | None = None,
 ) -> np.ndarray:
     """Render accumulated foreground probability in the full scene for a boolean row mask."""
-    device = model.get_xyz.device
-    xyz = model.get_xyz.detach().float()
-    quats = model.get_rotation.detach().float()
-    scales = model.get_scaling.detach().float()
-    opacities = model.get_opacity.detach().reshape(-1).float()
-    labels = torch.as_tensor(label_mask, dtype=torch.float32, device=device).unsqueeze(-1)
-    W = torch.as_tensor(camera.world_to_camera, dtype=torch.float32, device=device)[None]
-    K = torch.as_tensor(camera.intrinsics, dtype=torch.float32, device=device)[None]
+    scene = prepared if prepared is not None else PreparedSceneArrays.from_model(model)
+    device = scene.xyz.device
+    if isinstance(label_mask, torch.Tensor):
+        labels = label_mask
+    else:
+        labels = torch.as_tensor(label_mask, dtype=torch.float32, device=device).unsqueeze(-1)
+    W = torch.as_tensor(camera.world_to_camera, dtype=torch.float32, device=device)
+    K = torch.as_tensor(camera.intrinsics, dtype=torch.float32, device=device)
     with torch.no_grad():
+        if len(scene.xyz) > FRUSTUM_CULL_MIN_GAUSSIANS:
+            vis_mask = scene.alive & frustum_visible_mask(
+                scene.xyz,
+                scene.scales_max,
+                W,
+                K,
+                camera.width,
+                camera.height,
+                camera.znear,
+                camera.zfar,
+            )
+            vis_idx = torch.nonzero(vis_mask, as_tuple=False).reshape(-1)
+            if len(vis_idx) == 0:
+                return np.zeros((camera.height, camera.width), dtype=np.float32)
+            xyz = scene.xyz[vis_idx]
+            quats = scene.rot[vis_idx]
+            scales = scene.scales[vis_idx]
+            opacities = scene.opacity[vis_idx]
+            labels_v = labels[vis_idx]
+        else:
+            xyz = scene.xyz
+            quats = scene.rot
+            scales = scene.scales
+            opacities = scene.opacity
+            labels_v = labels
         pixels, _, _ = rasterization(
             xyz,
             quats,
             scales,
             opacities,
-            labels,
-            W,
-            K,
+            labels_v,
+            W[None],
+            K[None],
             camera.width,
             camera.height,
             near_plane=camera.znear,
             far_plane=camera.zfar,
+            packed=True,
         )
     return pixels[0, ..., 0].clamp(0.0, 1.0).cpu().numpy().astype(np.float32)
 
@@ -185,8 +222,12 @@ def compute_view_diagnostics(
         in_box = np.ones(len(pool_idx), dtype=bool)
     core_mask = in_box if int(in_box.sum()) >= 32 else np.ones(len(pool_idx), dtype=bool)
     core_ids = pool_idx[core_mask]
-    core_mask_full = np.zeros(len(full_model.get_xyz), dtype=bool)
+    prepared_full = PreparedSceneArrays.from_model(full_model)
+    core_mask_full = np.zeros(len(prepared_full.xyz), dtype=bool)
     core_mask_full[core_ids] = True
+    core_labels_t = torch.as_tensor(
+        core_mask_full, dtype=torch.float32, device=prepared_full.xyz.device
+    ).unsqueeze(-1)
 
     q_cam_raw = get_observation_camera(observations[0])
     q_up = -q_cam_raw.world_to_camera[1, :3].astype(np.float64)
@@ -241,9 +282,13 @@ def compute_view_diagnostics(
                 )
                 continue
 
-            std_alpha = _render_subset_alpha(full_model, core_ids, cam)
+            std_alpha = _render_subset_alpha(
+                full_model, core_ids, cam, prepared=prepared_full
+            )
             std_mass = float(std_alpha.sum())
-            full_prob = _render_label_probability(full_model, core_mask_full, cam)
+            full_prob = _render_label_probability(
+                full_model, core_labels_t, cam, prepared=prepared_full
+            )
             full_vis_ratio = float(
                 np.clip(full_prob.sum() / max(std_mass, 1e-4), 0.0, 1.0)
             )
