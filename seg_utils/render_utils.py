@@ -180,16 +180,24 @@ def render_gsplat_camera(gaussians, camera, width, height,
     world_to_camera[:3, 3] = t_w2c
     world_to_camera = world_to_camera.unsqueeze(0)  # [1, 4, 4]
     
-    fx = width / (2.0 * np.tan(camera.FoVx / 2.0))
-    fy = height / (2.0 * np.tan(camera.FoVy / 2.0))
-    cx = width / 2.0
-    cy = height / 2.0
-    
-    intrinsics = torch.tensor([
-        [fx, 0., cx],
-        [0., fy, cy],
-        [0., 0., 1.]
-    ], dtype=torch.float32, device=device).unsqueeze(0)  # [1, 3, 3]
+    cam_K = getattr(camera, "intrinsics", None)
+    if cam_K is not None:
+        K_np = np.asarray(cam_K, dtype=np.float32).copy()
+        sx = float(width) / float(getattr(camera, "image_width", width))
+        sy = float(height) / float(getattr(camera, "image_height", height))
+        K_np[0, :] *= sx
+        K_np[1, :] *= sy
+        intrinsics = torch.as_tensor(K_np, dtype=torch.float32, device=device).unsqueeze(0)
+    else:
+        fx = width / (2.0 * np.tan(camera.FoVx / 2.0))
+        fy = height / (2.0 * np.tan(camera.FoVy / 2.0))
+        cx = width / 2.0
+        cy = height / 2.0
+        intrinsics = torch.tensor([
+            [fx, 0., cx],
+            [0., fy, cy],
+            [0., 0., 1.]
+        ], dtype=torch.float32, device=device).unsqueeze(0)  # [1, 3, 3]
 
     render_image, alphas, meta = _render_gsplat_from_matrices(
         gaussians, intrinsics, world_to_camera, width, height,
@@ -508,9 +516,11 @@ def build_virtual_camera(intrinsics, world_to_camera, image_width, image_height,
     # Calculate field of view angle based on focal length and image size, FoV = 2 * arctan(image_size / (2 * focal_length))
     FoVx = float(2.0 * torch.atan(torch.tensor(float(image_width)) / (2.0 * fx)).detach().cpu())
     FoVy = float(2.0 * torch.atan(torch.tensor(float(image_height)) / (2.0 * fy)).detach().cpu())
-    return VirtualCamera(
+    vcam = VirtualCamera(
         custom_id=custom_id,
         R=R, T=T, FoVx=FoVx, FoVy=FoVy,
         image_width=image_width, image_height=image_height,
-        znear=znear, zfar=zfar,data_device=device
+        znear=znear, zfar=zfar, data_device=device,
     )
+    vcam.intrinsics = intrinsics.detach().cpu().numpy().astype(np.float32)
+    return vcam

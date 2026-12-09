@@ -12,10 +12,19 @@ import numpy as np
 import cv2
 
 def project_to_2d(viewpoint_camera, points3D):
-    """Project 3D points to 2D image plane"""
-    full_matrix = viewpoint_camera.full_proj_transform
+    """Project 3D points to 2D image plane (respecting explicit intrinsics when present)."""
     if points3D.shape[-1] != 4:
         points3D = F.pad(input=points3D, pad=(0, 1), mode='constant', value=1)
+    cam_K = getattr(viewpoint_camera, "intrinsics", None)
+    if cam_K is not None:
+        K = torch.as_tensor(cam_K, dtype=points3D.dtype, device=points3D.device)
+        p_cam = points3D @ viewpoint_camera.world_view_transform
+        z = p_cam[:, 2].clamp(min=1e-7)
+        u = K[0, 0] * (p_cam[:, 0] / z) + K[0, 2]
+        v = K[1, 1] * (p_cam[:, 1] / z) + K[1, 2]
+        return torch.round(torch.stack([u, v], dim=-1)).detach().clone()
+
+    full_matrix = viewpoint_camera.full_proj_transform
     p_hom = (points3D @ full_matrix).transpose(0, 1)
     p_w = 1.0 / (p_hom[-1, :] + 0.0000001)
     p_proj = p_hom[:3, :] * p_w
