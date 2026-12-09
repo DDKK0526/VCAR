@@ -1,3 +1,4 @@
+import weakref
 import torch
 import collections
 import numpy as np
@@ -261,6 +262,8 @@ def mask_render_evidence(gaussians, camera_spec, mask, max_dimension=1024):
 
 
 FRUSTUM_CULL_MIN_GAUSSIANS = 65536
+FRUSTUM_CULL_MAX_KEEP_RATIO = 0.45
+_PREPARED_SCENE_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 class PreparedSceneArrays:
@@ -307,10 +310,44 @@ class PreparedSceneArrays:
     def get_opacity(self) -> torch.Tensor:
         return self.opacity.unsqueeze(-1)
 
+    @staticmethod
+    def _cache_key(model):
+        raw_xyz = getattr(model, "_xyz", None)
+        raw_rot = getattr(model, "_rotation", None)
+        raw_scl = getattr(model, "_scaling", None)
+        raw_opa = getattr(model, "_opacity", None)
+        if not (
+            isinstance(raw_xyz, torch.Tensor)
+            and isinstance(raw_rot, torch.Tensor)
+            and isinstance(raw_scl, torch.Tensor)
+            and isinstance(raw_opa, torch.Tensor)
+        ):
+            return None
+        return (
+            raw_xyz.data_ptr(),
+            raw_xyz._version,
+            raw_rot.data_ptr(),
+            raw_rot._version,
+            raw_scl.data_ptr(),
+            raw_scl._version,
+            raw_opa.data_ptr(),
+            raw_opa._version,
+            int(getattr(model, "max_sh_degree", 0)),
+        )
+
     @classmethod
     def from_model(cls, model) -> "PreparedSceneArrays":
         if isinstance(model, cls):
             return model
+
+        key = cls._cache_key(model)
+        if key is not None:
+            try:
+                cached = _PREPARED_SCENE_CACHE.get(model)
+                if cached is not None and cached[0] == key:
+                    return cached[1]
+            except TypeError:
+                key = None
 
         def _det(tensor: torch.Tensor) -> torch.Tensor:
             out = tensor.detach().float()
@@ -322,7 +359,7 @@ class PreparedSceneArrays:
             scales = _det(model.get_scaling)
             scales_max = scales.max(dim=-1).values
             opacity = _det(model.get_opacity).reshape(-1)
-        return cls(
+        result = cls(
             xyz,
             rot,
             scales,
@@ -330,6 +367,12 @@ class PreparedSceneArrays:
             opacity,
             int(getattr(model, "max_sh_degree", 0)),
         )
+        if key is not None:
+            try:
+                _PREPARED_SCENE_CACHE[model] = (key, result)
+            except TypeError:
+                pass
+        return result
 
     def with_hidden_indices(self, hidden_indices) -> "PreparedSceneArrays":
         """Share geometry/scales/rotations while zeroing opacity on hidden rows."""
@@ -430,20 +473,21 @@ def _render_pixel_contributions(
             vis_idx = torch.nonzero(vis_mask, as_tuple=False).reshape(-1)
             if len(vis_idx) == 0:
                 return torch.zeros((n_total, channels), dtype=torch.float32, device=device)
-            colors = torch.zeros(
-                (len(vis_idx), channels), dtype=torch.float32, device=device, requires_grad=True
-            )
-            pixels, _, _ = rasterization(
-                means[vis_idx], rot[vis_idx], scales[vis_idx], opacity[vis_idx], colors,
-                W[None], K[None], width, height,
-                near_plane=camera_spec.znear, far_plane=camera_spec.zfar,
-                packed=True,
-            )
-            objective = (pixels[0] * torch.as_tensor(pixel_weights, dtype=colors.dtype, device=device)).sum()
-            sub_contrib, = torch.autograd.grad(objective, colors)
-            out = torch.zeros((n_total, channels), dtype=torch.float32, device=device)
-            out[vis_idx] = sub_contrib.detach().clamp_min_(0)
-            return out
+            if len(vis_idx) < int(n_total * FRUSTUM_CULL_MAX_KEEP_RATIO):
+                colors = torch.zeros(
+                    (len(vis_idx), channels), dtype=torch.float32, device=device, requires_grad=True
+                )
+                pixels, _, _ = rasterization(
+                    means[vis_idx], rot[vis_idx], scales[vis_idx], opacity[vis_idx], colors,
+                    W[None], K[None], width, height,
+                    near_plane=camera_spec.znear, far_plane=camera_spec.zfar,
+                    packed=True,
+                )
+                objective = (pixels[0] * torch.as_tensor(pixel_weights, dtype=colors.dtype, device=device)).sum()
+                sub_contrib, = torch.autograd.grad(objective, colors)
+                out = torch.zeros((n_total, channels), dtype=torch.float32, device=device)
+                out[vis_idx] = sub_contrib.detach().clamp_min_(0)
+                return out
 
         colors = torch.zeros((n_total, channels), dtype=torch.float32, device=device, requires_grad=True)
         pixels, _, _ = rasterization(

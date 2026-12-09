@@ -12,6 +12,7 @@ Pipeline stages:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 import json
@@ -740,37 +741,57 @@ def _prepare_dino_three_zone_masks(
             session.config.dino_local_positive_threshold,
             negative_exempt_threshold=neg_exempt_thresh,
         )
-        for item, (gated_u8, exempt_u8, full_prob, view_patches, metrics) in zip(
-            supp_obs, batch_outputs
-        ):
-            destination = mask_dir / f"{item.sam_frame_idx:05d}.png"
-            if not cv2.imwrite(str(destination), gated_u8):
-                raise OSError(f"Cannot save DINO foreground mask: {destination}")
-            gated_masks[item.camera_id] = gated_u8
+        def _write_dino_artifacts(
+            dest_fg: Path,
+            arr_fg: np.ndarray,
+            dest_ex: Path,
+            arr_ex: np.ndarray,
+            dest_patch: Path,
+            patches_dict: dict[str, Any] | None,
+        ) -> None:
+            if not cv2.imwrite(str(dest_fg), arr_fg):
+                raise OSError(f"Cannot save DINO foreground mask: {dest_fg}")
+            if not cv2.imwrite(str(dest_ex), arr_ex):
+                raise OSError(f"Cannot save DINO exempt mask: {dest_ex}")
+            if patches_dict is not None:
+                np.savez(dest_patch, **patches_dict)
 
-            exempt_dest = exempt_dir / f"{item.sam_frame_idx:05d}.png"
-            if not cv2.imwrite(str(exempt_dest), exempt_u8):
-                raise OSError(f"Cannot save DINO exempt mask: {exempt_dest}")
-            exempt_masks[item.camera_id] = exempt_u8
-
-            gate.view_patches = view_patches
-            gate.save_patch_diagnostics(patch_dir / f"{item.sam_frame_idx:05d}.npz")
-            allows_neg = item.vote_mode != "rendered_positive_only"
-            masks_by_id[item.camera_id] = build_three_zone_mask(
-                item.mask,
-                gated_u8,
-                exempt_u8,
-                allows_negative=allows_neg,
-                dino_prob=full_prob,
-                neg_exempt_threshold=neg_exempt_thresh,
-            )
-            info["views"].append(
-                dict(
-                    metrics,
-                    camera_id=item.camera_id,
-                    sam_frame_idx=item.sam_frame_idx,
+        with ThreadPoolExecutor(max_workers=4) as io_pool:
+            dino_futures = []
+            for item, (gated_u8, exempt_u8, full_prob, view_patches, metrics) in zip(
+                supp_obs, batch_outputs
+            ):
+                gated_masks[item.camera_id] = gated_u8
+                exempt_masks[item.camera_id] = exempt_u8
+                dino_futures.append(
+                    io_pool.submit(
+                        _write_dino_artifacts,
+                        mask_dir / f"{item.sam_frame_idx:05d}.png",
+                        gated_u8,
+                        exempt_dir / f"{item.sam_frame_idx:05d}.png",
+                        exempt_u8,
+                        patch_dir / f"{item.sam_frame_idx:05d}.npz",
+                        view_patches,
+                    )
                 )
-            )
+                allows_neg = item.vote_mode != "rendered_positive_only"
+                masks_by_id[item.camera_id] = build_three_zone_mask(
+                    item.mask,
+                    gated_u8,
+                    exempt_u8,
+                    allows_negative=allows_neg,
+                    dino_prob=full_prob,
+                    neg_exempt_threshold=neg_exempt_thresh,
+                )
+                info["views"].append(
+                    dict(
+                        metrics,
+                        camera_id=item.camera_id,
+                        sam_frame_idx=item.sam_frame_idx,
+                    )
+                )
+            for fut in dino_futures:
+                fut.result()
     else:
         for item in observations:
             if item.camera_id == query_id:
@@ -1192,52 +1213,58 @@ def _render_completion_frames(
         if len(camera_specs) > 1
         else None
     )
-    for camera_spec in camera_specs:
-        is_query = camera_spec.camera_id == session.query.query_camera_id
-        if is_query and kept_specs:
-            raise ValueError("Completion must begin with the frozen query frame")
-        render_spec = (
-            scale_camera_spec(camera_spec, COMPLETION_MAX_DIMENSION)
+    with ThreadPoolExecutor(max_workers=4) as io_pool:
+        write_futures = []
+        for camera_spec in camera_specs:
+            is_query = camera_spec.camera_id == session.query.query_camera_id
+            if is_query and kept_specs:
+                raise ValueError("Completion must begin with the frozen query frame")
+            render_spec = (
+                scale_camera_spec(camera_spec, COMPLETION_MAX_DIMENSION)
+                if (
+                    is_query
+                    and target_dims is not None
+                    and (camera_spec.width, camera_spec.height) != target_dims
+                )
+                else camera_spec
+            )
+            render_camera = render_spec.to_render_camera()
+            image, alphas, render_meta = render_gsplat_camera(
+                gaussians,
+                render_camera,
+                render_spec.width,
+                render_spec.height,
+                znear=render_spec.znear,
+                zfar=render_spec.zfar,
+                backgrounds=session.ctx.background,
+            )
+            del alphas, render_meta
+            content_ratio = float(np.any(image < 250, axis=2).mean())
             if (
-                is_query
-                and target_dims is not None
-                and (camera_spec.width, camera_spec.height) != target_dims
+                not keep_empty_frames
+                and not is_query
+                and content_ratio < session.config.empty_frame_threshold
+            ):
+                del render_camera
+                continue
+            frame_index = len(kept_specs)
+            write_futures.append(
+                io_pool.submit(_save_rgb, frame_dir / f"{frame_index:05d}.jpg", image)
             )
-            else camera_spec
-        )
-        render_camera = render_spec.to_render_camera()
-        image, alphas, render_meta = render_gsplat_camera(
-            gaussians,
-            render_camera,
-            render_spec.width,
-            render_spec.height,
-            znear=render_spec.znear,
-            zfar=render_spec.zfar,
-            backgrounds=session.ctx.background,
-        )
-        del alphas, render_meta
-        content_ratio = float(np.any(image < 250, axis=2).mean())
-        if (
-            not keep_empty_frames
-            and not is_query
-            and content_ratio < session.config.empty_frame_threshold
-        ):
-            del render_camera
-            continue
-        frame_index = len(kept_specs)
-        _save_rgb(frame_dir / f"{frame_index:05d}.jpg", image)
-        kept_specs.append(camera_spec)
-        if camera_spec.camera_id in kept_cameras:
-            raise ValueError(
-                f"Duplicate rendered camera_id: {camera_spec.camera_id}"
+            kept_specs.append(camera_spec)
+            if camera_spec.camera_id in kept_cameras:
+                raise ValueError(
+                    f"Duplicate rendered camera_id: {camera_spec.camera_id}"
+                )
+            kept_cameras[camera_spec.camera_id] = (
+                camera_spec.to_render_camera()
+                if render_spec is not camera_spec
+                else render_camera
             )
-        kept_cameras[camera_spec.camera_id] = (
-            camera_spec.to_render_camera()
-            if render_spec is not camera_spec
-            else render_camera
-        )
-        if not is_query and isinstance(frames_rgb_sink, dict):
-            frames_rgb_sink[camera_spec.camera_id] = image
+            if not is_query and isinstance(frames_rgb_sink, dict):
+                frames_rgb_sink[camera_spec.camera_id] = image
+        for fut in write_futures:
+            fut.result()
 
     return kept_specs, kept_cameras
 
