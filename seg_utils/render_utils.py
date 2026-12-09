@@ -272,7 +272,7 @@ class PreparedSceneArrays:
     to rendering and occlusion helpers.
     """
 
-    __slots__ = ("xyz", "rot", "scales", "scales_max", "opacity", "alive")
+    __slots__ = ("xyz", "rot", "scales", "scales_max", "opacity", "alive", "max_sh_degree")
 
     def __init__(
         self,
@@ -281,6 +281,7 @@ class PreparedSceneArrays:
         scales: torch.Tensor,
         scales_max: torch.Tensor,
         opacity: torch.Tensor,
+        max_sh_degree: int = 0,
     ) -> None:
         self.xyz = xyz
         self.rot = rot
@@ -288,9 +289,29 @@ class PreparedSceneArrays:
         self.scales_max = scales_max
         self.opacity = opacity
         self.alive = opacity > 0.0
+        self.max_sh_degree = max_sh_degree
+
+    @property
+    def get_xyz(self) -> torch.Tensor:
+        return self.xyz
+
+    @property
+    def get_rotation(self) -> torch.Tensor:
+        return self.rot
+
+    @property
+    def get_scaling(self) -> torch.Tensor:
+        return self.scales
+
+    @property
+    def get_opacity(self) -> torch.Tensor:
+        return self.opacity.unsqueeze(-1)
 
     @classmethod
     def from_model(cls, model) -> "PreparedSceneArrays":
+        if isinstance(model, cls):
+            return model
+
         def _det(tensor: torch.Tensor) -> torch.Tensor:
             out = tensor.detach().float()
             return out.clone() if torch.is_inference(out) else out
@@ -301,7 +322,14 @@ class PreparedSceneArrays:
             scales = _det(model.get_scaling)
             scales_max = scales.max(dim=-1).values
             opacity = _det(model.get_opacity).reshape(-1)
-        return cls(xyz, rot, scales, scales_max, opacity)
+        return cls(
+            xyz,
+            rot,
+            scales,
+            scales_max,
+            opacity,
+            int(getattr(model, "max_sh_degree", 0)),
+        )
 
     def with_hidden_indices(self, hidden_indices) -> "PreparedSceneArrays":
         """Share geometry/scales/rotations while zeroing opacity on hidden rows."""
@@ -309,7 +337,14 @@ class PreparedSceneArrays:
         if len(hidden_indices) > 0:
             idx_t = torch.as_tensor(hidden_indices, dtype=torch.long, device=opacity.device)
             opacity[idx_t] = 0.0
-        return PreparedSceneArrays(self.xyz, self.rot, self.scales, self.scales_max, opacity)
+        return PreparedSceneArrays(
+            self.xyz,
+            self.rot,
+            self.scales,
+            self.scales_max,
+            opacity,
+            self.max_sh_degree,
+        )
 
 
 @torch.no_grad()
@@ -355,6 +390,8 @@ def _render_pixel_contributions(
     prepared: PreparedSceneArrays | None = None,
 ):
     """Integrate fixed image channels without modifying any model gradients."""
+    if prepared is None and isinstance(gaussians, PreparedSceneArrays):
+        prepared = gaussians
     height, width, channels = pixel_weights.shape
     device = gaussians.get_xyz.device if prepared is None else prepared.xyz.device
     # Some callers run inference_mode; saved tensors for the color backward

@@ -234,19 +234,21 @@ def compute_domain_occlusion(
     prepared: PreparedSceneArrays | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Identify pixels where non-foreground geometry in domain_model occludes the foreground."""
-    scene = prepared if prepared is not None else PreparedSceneArrays.from_model(domain_model)
-    std_depth, std_alpha = render_depth_and_alpha(
-        domain_model, fg_ids_domain, camera, prepared=scene
-    )
+    if prepared is not None:
+        model_arg: Any = prepared
+    elif isinstance(domain_model, PreparedSceneArrays):
+        model_arg = domain_model
+    elif hasattr(domain_model, "get_xyz"):
+        model_arg = PreparedSceneArrays.from_model(domain_model)
+    else:
+        model_arg = domain_model
+
+    std_depth, std_alpha = render_depth_and_alpha(model_arg, fg_ids_domain, camera)
     if len(bg_ids_domain) == 0:
         return np.zeros_like(std_alpha, dtype=bool), std_alpha, std_depth
 
-    occ_depth, occ_alpha = render_depth_and_alpha(
-        domain_model, bg_ids_domain, camera, prepared=scene
-    )
-    dom_prob = render_domain_fg_prob(
-        domain_model, fg_mask_domain, camera, prepared=scene
-    )
+    occ_depth, occ_alpha = render_depth_and_alpha(model_arg, bg_ids_domain, camera)
+    dom_prob = render_domain_fg_prob(model_arg, fg_mask_domain, camera)
     margin = max(0.01 * float(support_radius), 1e-3)
 
     occluded = (
@@ -319,14 +321,14 @@ def filter_hidden_background(
             ones = np.ones((cam.height, cam.width), dtype=np.float32)
             w_f = np.stack([allowed, ones], axis=-1)
             c_f = _render_pixel_contributions(
-                full_model, cam, w_f, prepared=prepared_full
+                prepared_full, cam, w_f
             ).detach().cpu().numpy()
             all_full_in += c_f[cur_ids, 0]
             q_full_vis = c_f[cur_ids, 1]
         else:
             w_f = allowed[..., None]
             c_f = _render_pixel_contributions(
-                full_model, cam, w_f, prepared=prepared_full
+                prepared_full, cam, w_f
             ).detach().cpu().numpy()
             all_full_in += c_f[cur_ids, 0]
 
@@ -349,18 +351,17 @@ def filter_hidden_background(
             neg_eff = tz.negative.astype(np.float32)
         else:
             occ, _, _ = compute_domain_occlusion(
-                coarse_model,
+                prepared_coarse,
                 cur_pool,
                 coarse_bg_ids,
                 coarse_fg_mask,
                 cam,
                 support_radius,
-                prepared=prepared_coarse,
             )
             neg_eff = (tz.negative & ~occ).astype(np.float32)
         ones = np.ones((cam.height, cam.width), dtype=np.float32)
         w_std = np.stack([allowed, neg_eff, ones], axis=-1)
-        c_std = _render_pixel_contributions(fg_sub, cam, w_std, prepared=prepared_fg).detach().cpu().numpy()
+        c_std = _render_pixel_contributions(prepared_fg, cam, w_std).detach().cpu().numpy()
         v_std_in[:, vi] = c_std[:, 0]
         v_std_out[:, vi] = c_std[:, 1]
         v_std_vis[:, vi] = c_std[:, 2]

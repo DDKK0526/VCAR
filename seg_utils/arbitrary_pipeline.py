@@ -1182,20 +1182,27 @@ def _render_completion_frames(
     gaussians: GaussianModel,
     camera_specs: list[CameraSpec],
     frame_dir: Path,
-    *,
-    query_render_spec: CameraSpec | None = None,
-) -> tuple[list[CameraSpec], dict[str, Any], dict[str, np.ndarray]]:
+) -> tuple[list[CameraSpec], dict[str, Any]]:
     keep_empty_frames = session.config.completion_strategy == "full_ring"
     kept_specs: list[CameraSpec] = []
     kept_cameras: dict[str, Any] = {}
-    frames_rgb: dict[str, np.ndarray] = {}
+    frames_rgb_sink = getattr(session, "_completion_frames_rgb", None)
+    target_dims = (
+        (camera_specs[1].width, camera_specs[1].height)
+        if len(camera_specs) > 1
+        else None
+    )
     for camera_spec in camera_specs:
         is_query = camera_spec.camera_id == session.query.query_camera_id
         if is_query and kept_specs:
             raise ValueError("Completion must begin with the frozen query frame")
         render_spec = (
-            query_render_spec
-            if (is_query and query_render_spec is not None)
+            scale_camera_spec(camera_spec, COMPLETION_MAX_DIMENSION)
+            if (
+                is_query
+                and target_dims is not None
+                and (camera_spec.width, camera_spec.height) != target_dims
+            )
             else camera_spec
         )
         render_camera = render_spec.to_render_camera()
@@ -1229,10 +1236,10 @@ def _render_completion_frames(
             if render_spec is not camera_spec
             else render_camera
         )
-        if not is_query:
-            frames_rgb[camera_spec.camera_id] = image
+        if not is_query and isinstance(frames_rgb_sink, dict):
+            frames_rgb_sink[camera_spec.camera_id] = image
 
-    return kept_specs, kept_cameras, frames_rgb
+    return kept_specs, kept_cameras
 
 
 def _run_full_ring_completion(
@@ -1247,7 +1254,6 @@ def _run_full_ring_completion(
     list[Observation],
     list[int],
     dict[int, dict[str, Any]],
-    dict[str, np.ndarray],
 ]:
     """Propagate each half ring from Query, then merge camera-bound evidence."""
     query_spec = session.cameras.get(session.query.query_camera_id)
@@ -1269,7 +1275,6 @@ def _run_full_ring_completion(
     mask_folder.mkdir(parents=True)
     merged_specs: list[CameraSpec] = []
     merged_cameras: dict[str, Any] = {}
-    merged_frames_rgb: dict[str, np.ndarray] = {}
     quality: dict[int, dict[str, Any]] = {}
     for name, branch_specs in (
         ("left", virtual_specs[:12]),
@@ -1278,19 +1283,13 @@ def _run_full_ring_completion(
         branch = _create_stage_directory(completion_dir, name)
         frames = branch / "frames"
         frames.mkdir()
-        specs, cameras, branch_rgb = _render_completion_frames(
-            session,
-            gaussians,
-            [query_spec, *branch_specs],
-            frames,
-            query_render_spec=query_render_spec,
+        specs, cameras = _render_completion_frames(
+            session, gaussians, [query_spec, *branch_specs], frames
         )
         mapping = branch / "frame_mapping.json"
         _write_observation_mapping(mapping, f"completion_{name}", specs)
         _release_cuda()
-        masks, branch_quality = _call_sam(
-            frames, sam_query, session.config.api_url, save_segframes=False
-        )
+        masks, branch_quality = _call_sam(frames, sam_query, session.config.api_url)
         _freeze_query_anchor(masks, initial, session.query.object_name)
         _write_observation_mapping(mapping, f"completion_{name}", specs, masks)
         branch_obs, _ = _collect_observations(
@@ -1314,8 +1313,6 @@ def _run_full_ring_completion(
             index = len(merged_specs)
             merged_specs.append(spec)
             merged_cameras[spec.camera_id] = cameras[spec.camera_id]
-            if spec.camera_id in branch_rgb:
-                merged_frames_rgb[spec.camera_id] = branch_rgb[spec.camera_id]
             shutil.copy2(
                 frames / f"{local_idx:05d}.jpg", frame_dir / f"{index:05d}.jpg"
             )
@@ -1334,14 +1331,7 @@ def _run_full_ring_completion(
         merged_cameras,
         session.config.empty_mask_threshold,
     )
-    return (
-        merged_specs,
-        merged_cameras,
-        observations,
-        skipped,
-        quality,
-        merged_frames_rgb,
-    )
+    return merged_specs, merged_cameras, observations, skipped, quality
 
 
 def _run_completion(
@@ -1357,7 +1347,6 @@ def _run_completion(
     list[Observation],
     list[int],
     dict[int, dict[str, Any]],
-    dict[str, np.ndarray],
 ]:
     """Run either sampling path in one explicit Gaussian rendering domain."""
     if full_ring:
@@ -1375,19 +1364,13 @@ def _run_completion(
         else query_spec
     )
     sam_query = _scale_query_for_camera(session.query, query_spec, query_render_spec)
-    specs, cameras, frames_rgb = _render_completion_frames(
-        session,
-        gaussians,
-        [query_spec, *virtual_specs],
-        frame_dir,
-        query_render_spec=query_render_spec,
+    specs, cameras = _render_completion_frames(
+        session, gaussians, [query_spec, *virtual_specs], frame_dir
     )
     mapping_path = completion_dir / "frame_mapping.json"
     _write_observation_mapping(mapping_path, "completion", specs)
     _release_cuda()
-    masks, quality = _call_sam(
-        frame_dir, sam_query, session.config.api_url, save_segframes=False
-    )
+    masks, quality = _call_sam(frame_dir, sam_query, session.config.api_url)
     _freeze_query_anchor(masks, initial, session.query.object_name)
     _write_observation_mapping(mapping_path, "completion", specs, masks)
     observations, skipped = _collect_observations(
@@ -1397,7 +1380,7 @@ def _run_completion(
         cameras,
         session.config.empty_mask_threshold,
     )
-    return specs, cameras, observations, skipped, quality, frames_rgb
+    return specs, cameras, observations, skipped, quality
 
 
 def _apply_boundary_refinement(
@@ -2562,13 +2545,14 @@ def run_arbitrary_view_pipeline(
     if virtual_specs:
         with GaussianModelScope(ctx.sh_degree, initial["coarse_path"]) as coarse:
             completion_dir = _create_stage_directory(output_path, "completion")
+            completion_frames_rgb: dict[str, np.ndarray] = {}
+            session._completion_frames_rgb = completion_frames_rgb
             (
                 observed_specs,
                 observed_cameras,
                 observations,
                 skipped_masks,
                 sam_quality_by_frame,
-                completion_frames_rgb,
             ) = _run_completion(
                 session,
                 initial,
@@ -2598,6 +2582,7 @@ def run_arbitrary_view_pipeline(
                 )
             )
             completion_frames_rgb.clear()
+            delattr(session, '_completion_frames_rgb')
             if config.use_dino_local_positive_gate:
                 dino_directory = completion_dir / "dino_local_positive"
                 (dino_directory / "quality.json").write_text(
