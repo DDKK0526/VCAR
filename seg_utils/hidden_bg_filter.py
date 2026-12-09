@@ -122,23 +122,6 @@ def render_depth_and_alpha(
     K = torch.as_tensor(camera.intrinsics, dtype=torch.float32, device=device)
     with torch.no_grad():
         idx = torch.as_tensor(row_ids, dtype=torch.long, device=device)
-        if len(idx) > FRUSTUM_CULL_MIN_GAUSSIANS:
-            vis = scene.alive[idx] & frustum_visible_mask(
-                scene.xyz[idx],
-                scene.scales_max[idx],
-                W,
-                K,
-                w,
-                h,
-                camera.znear,
-                camera.zfar,
-            )
-            idx = idx[vis]
-            if len(idx) == 0:
-                return (
-                    np.full((h, w), np.inf, dtype=np.float32),
-                    np.zeros((h, w), dtype=np.float32),
-                )
         xyz = scene.xyz[idx]
         rot = scene.rot[idx]
         scales = scene.scales[idx]
@@ -157,7 +140,6 @@ def render_depth_and_alpha(
             h,
             near_plane=camera.znear,
             far_plane=camera.zfar,
-            packed=True,
             render_mode="ED",
         )
     depth = depth_t[0, ..., 0].cpu().numpy().astype(np.float32)
@@ -179,51 +161,18 @@ def render_domain_fg_prob(
     K = torch.as_tensor(camera.intrinsics, dtype=torch.float32, device=device)
     with torch.no_grad():
         labels = torch.as_tensor(fg_mask_domain, dtype=torch.float32, device=device)[:, None]
-        if len(scene.xyz) > FRUSTUM_CULL_MIN_GAUSSIANS:
-            vis_mask = scene.alive & frustum_visible_mask(
-                scene.xyz,
-                scene.scales_max,
-                W,
-                K,
-                camera.width,
-                camera.height,
-                camera.znear,
-                camera.zfar,
-            )
-            vis_idx = torch.nonzero(vis_mask, as_tuple=False).reshape(-1)
-            if len(vis_idx) == 0:
-                return np.zeros((camera.height, camera.width), dtype=np.float32)
-            if len(vis_idx) < int(len(scene.xyz) * FRUSTUM_CULL_MAX_KEEP_RATIO):
-                xyz = scene.xyz[vis_idx]
-                rot = scene.rot[vis_idx]
-                scales = scene.scales[vis_idx]
-                opacities = scene.opacity[vis_idx]
-                labels_v = labels[vis_idx]
-            else:
-                xyz = scene.xyz
-                rot = scene.rot
-                scales = scene.scales
-                opacities = scene.opacity
-                labels_v = labels
-        else:
-            xyz = scene.xyz
-            rot = scene.rot
-            scales = scene.scales
-            opacities = scene.opacity
-            labels_v = labels
         pix, _, _ = rasterization(
-            xyz,
-            rot,
-            scales,
-            opacities,
-            labels_v,
+            scene.xyz,
+            scene.rot,
+            scene.scales,
+            scene.opacity,
+            labels,
             W[None],
             K[None],
             camera.width,
             camera.height,
             near_plane=camera.znear,
             far_plane=camera.zfar,
-            packed=True,
         )
     return pix[0, ..., 0].clamp(0.0, 1.0).cpu().numpy().astype(np.float32)
 

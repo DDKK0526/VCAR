@@ -466,35 +466,11 @@ def _render_pixel_contributions(
         W = torch.as_tensor(camera_spec.world_to_camera, dtype=torch.float32, device=device)
         K = torch.as_tensor(intrinsics, dtype=torch.float32, device=device)
 
-        if n_total > FRUSTUM_CULL_MIN_GAUSSIANS:
-            vis_mask = alive & frustum_visible_mask(
-                means, scales_max, W, K, width, height, camera_spec.znear, camera_spec.zfar
-            )
-            vis_idx = torch.nonzero(vis_mask, as_tuple=False).reshape(-1)
-            if len(vis_idx) == 0:
-                return torch.zeros((n_total, channels), dtype=torch.float32, device=device)
-            if len(vis_idx) < int(n_total * FRUSTUM_CULL_MAX_KEEP_RATIO):
-                colors = torch.zeros(
-                    (len(vis_idx), channels), dtype=torch.float32, device=device, requires_grad=True
-                )
-                pixels, _, _ = rasterization(
-                    means[vis_idx], rot[vis_idx], scales[vis_idx], opacity[vis_idx], colors,
-                    W[None], K[None], width, height,
-                    near_plane=camera_spec.znear, far_plane=camera_spec.zfar,
-                    packed=True,
-                )
-                objective = (pixels[0] * torch.as_tensor(pixel_weights, dtype=colors.dtype, device=device)).sum()
-                sub_contrib, = torch.autograd.grad(objective, colors)
-                out = torch.zeros((n_total, channels), dtype=torch.float32, device=device)
-                out[vis_idx] = sub_contrib.detach().clamp_min_(0)
-                return out
-
         colors = torch.zeros((n_total, channels), dtype=torch.float32, device=device, requires_grad=True)
         pixels, _, _ = rasterization(
             means, rot, scales, opacity, colors,
             W[None], K[None], width, height,
             near_plane=camera_spec.znear, far_plane=camera_spec.zfar,
-            packed=True,
         )
         objective = (pixels[0] * torch.as_tensor(pixel_weights, dtype=colors.dtype, device=device)).sum()
         contributions, = torch.autograd.grad(objective, colors)
