@@ -92,6 +92,7 @@ FINE_FILENAME = "fine.ply"
 COMPRESSION_FILENAME = "compression.ply"
 BACKGROUND_FILENAME = "background.ply"
 EVIDENCE_MAX_DIMENSION = 1024
+COMPLETION_MAX_DIMENSION = 1024
 
 
 @dataclass(frozen=True)
@@ -223,10 +224,40 @@ def _sam_prompt(query: SegmentationQuery) -> tuple[list, Optional[list]]:
     return points, boxes
 
 
+def _scale_query_for_camera(
+    query: SegmentationQuery,
+    source_camera: CameraSpec,
+    target_camera: CameraSpec,
+) -> SegmentationQuery:
+    """Scale pixel-space prompt coordinates when completion frames are downscaled."""
+    if (
+        source_camera.width == target_camera.width
+        and source_camera.height == target_camera.height
+    ):
+        return query
+    sx = float(target_camera.width) / float(source_camera.width)
+    sy = float(target_camera.height) / float(source_camera.height)
+    fg_points = [[int(round(p[0] * sx)), int(round(p[1] * sy))] for p in query.fg_points]
+    bg_points = [[int(round(p[0] * sx)), int(round(p[1] * sy))] for p in query.bg_points]
+    box = (
+        [
+            int(round(query.box[0] * sx)),
+            int(round(query.box[1] * sy)),
+            int(round(query.box[2] * sx)),
+            int(round(query.box[3] * sy)),
+        ]
+        if query.box
+        else None
+    )
+    return replace(query, fg_points=fg_points, bg_points=bg_points, box=box)
+
+
 def _call_sam(
     frame_folder: Path,
     query: SegmentationQuery,
     api_url: str,
+    *,
+    save_segframes: bool = False,
 ) -> tuple[Path, dict[int, dict[str, float | None]]]:
     points, boxes = _sam_prompt(query)
     result = call_sam_video_segment(
@@ -237,6 +268,7 @@ def _call_sam(
         text=(query.text.strip() if query.text and query.text.strip() else None),
         object_name=query.object_name,
         api_url=f"{api_url.rstrip('/')}/segment",
+        save_segframes=save_segframes,
     )
     if not result.get("success"):
         raise RuntimeError(
@@ -594,6 +626,8 @@ def _prepare_dino_three_zone_masks(
     initial: dict[str, Any],
     observations: list[Observation],
     completion_dir: Path,
+    *,
+    frames_rgb: dict[str, np.ndarray] | None = None,
 ) -> tuple[
     dict[str, ThreeZoneMask],
     dict[str, np.ndarray],
@@ -651,12 +685,20 @@ def _prepare_dino_three_zone_masks(
         )
 
     query_obs = initial["query_observation"]
-    query_frame = session.output_dir / "query/frames/00000.jpg"
-    rgb = cv2.imread(str(query_frame))
-    if rgb is None:
-        raise OSError(f"Cannot read DINO Query RGB: {query_frame}")
+    query_rgb_mem = initial.get("query_rgb")
+    if query_rgb_mem is not None and query_rgb_mem.shape[:2] == (
+        query_obs.camera_spec.height,
+        query_obs.camera_spec.width,
+    ):
+        query_rgb_input = query_rgb_mem
+    else:
+        query_frame = session.output_dir / "query/frames/00000.jpg"
+        rgb_bgr = cv2.imread(str(query_frame))
+        if rgb_bgr is None:
+            raise OSError(f"Cannot read DINO Query RGB: {query_frame}")
+        query_rgb_input = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2RGB)
     training = gate.fit(
-        cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB),
+        query_rgb_input,
         query_obs.mask,
         query_obs.camera_spec,
         initial["support"],
@@ -676,35 +718,42 @@ def _prepare_dino_three_zone_masks(
     )
 
     if training["status"] == "ready":
-        for item in observations:
-            if item.camera_id == query_id:
-                continue
-            frame = completion_dir / "frames" / f"{item.sam_frame_idx:05d}.jpg"
-            rgb = cv2.imread(str(frame))
-            if rgb is None:
-                raise OSError(f"Cannot read DINO supplemental RGB: {frame}")
-            gated_u8, metrics = gate.filter_mask(
-                cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB),
-                item.mask,
-                item.camera_spec,
-                session.config.dino_local_positive_threshold,
-                negative_exempt_threshold=neg_exempt_thresh,
-            )
+        supp_obs = [item for item in observations if item.camera_id != query_id]
+        batch_inputs: list[tuple[np.ndarray, np.ndarray, CameraSpec]] = []
+        for item in supp_obs:
+            rgb_mem = frames_rgb.get(item.camera_id) if frames_rgb is not None else None
+            if rgb_mem is not None and rgb_mem.shape[:2] == (
+                item.camera_spec.height,
+                item.camera_spec.width,
+            ):
+                rgb_in = rgb_mem
+            else:
+                frame = completion_dir / "frames" / f"{item.sam_frame_idx:05d}.jpg"
+                rgb_bgr = cv2.imread(str(frame))
+                if rgb_bgr is None:
+                    raise OSError(f"Cannot read DINO supplemental RGB: {frame}")
+                rgb_in = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2RGB)
+            batch_inputs.append((rgb_in, item.mask, item.camera_spec))
+
+        batch_outputs = gate.filter_masks_batch(
+            batch_inputs,
+            session.config.dino_local_positive_threshold,
+            negative_exempt_threshold=neg_exempt_thresh,
+        )
+        for item, (gated_u8, exempt_u8, full_prob, view_patches, metrics) in zip(
+            supp_obs, batch_outputs
+        ):
             destination = mask_dir / f"{item.sam_frame_idx:05d}.png"
             if not cv2.imwrite(str(destination), gated_u8):
                 raise OSError(f"Cannot save DINO foreground mask: {destination}")
             gated_masks[item.camera_id] = gated_u8
 
-            exempt_u8 = (
-                gate.last_exempt_mask
-                if gate.last_exempt_mask is not None
-                else np.zeros_like(gated_u8)
-            )
             exempt_dest = exempt_dir / f"{item.sam_frame_idx:05d}.png"
             if not cv2.imwrite(str(exempt_dest), exempt_u8):
                 raise OSError(f"Cannot save DINO exempt mask: {exempt_dest}")
             exempt_masks[item.camera_id] = exempt_u8
 
+            gate.view_patches = view_patches
             gate.save_patch_diagnostics(patch_dir / f"{item.sam_frame_idx:05d}.npz")
             allows_neg = item.vote_mode != "rendered_positive_only"
             masks_by_id[item.camera_id] = build_three_zone_mask(
@@ -712,7 +761,7 @@ def _prepare_dino_three_zone_masks(
                 gated_u8,
                 exempt_u8,
                 allows_negative=allows_neg,
-                dino_prob=gate.last_dino_prob,
+                dino_prob=full_prob,
                 neg_exempt_threshold=neg_exempt_thresh,
             )
             info["views"].append(
@@ -1133,22 +1182,30 @@ def _render_completion_frames(
     gaussians: GaussianModel,
     camera_specs: list[CameraSpec],
     frame_dir: Path,
-) -> tuple[list[CameraSpec], dict[str, Any]]:
+    *,
+    query_render_spec: CameraSpec | None = None,
+) -> tuple[list[CameraSpec], dict[str, Any], dict[str, np.ndarray]]:
     keep_empty_frames = session.config.completion_strategy == "full_ring"
     kept_specs: list[CameraSpec] = []
     kept_cameras: dict[str, Any] = {}
+    frames_rgb: dict[str, np.ndarray] = {}
     for camera_spec in camera_specs:
-        camera = camera_spec.to_render_camera()
         is_query = camera_spec.camera_id == session.query.query_camera_id
         if is_query and kept_specs:
             raise ValueError("Completion must begin with the frozen query frame")
+        render_spec = (
+            query_render_spec
+            if (is_query and query_render_spec is not None)
+            else camera_spec
+        )
+        render_camera = render_spec.to_render_camera()
         image, alphas, render_meta = render_gsplat_camera(
             gaussians,
-            camera,
-            camera_spec.width,
-            camera_spec.height,
-            znear=camera_spec.znear,
-            zfar=camera_spec.zfar,
+            render_camera,
+            render_spec.width,
+            render_spec.height,
+            znear=render_spec.znear,
+            zfar=render_spec.zfar,
             backgrounds=session.ctx.background,
         )
         del alphas, render_meta
@@ -1158,7 +1215,7 @@ def _render_completion_frames(
             and not is_query
             and content_ratio < session.config.empty_frame_threshold
         ):
-            del camera
+            del render_camera
             continue
         frame_index = len(kept_specs)
         _save_rgb(frame_dir / f"{frame_index:05d}.jpg", image)
@@ -1167,9 +1224,15 @@ def _render_completion_frames(
             raise ValueError(
                 f"Duplicate rendered camera_id: {camera_spec.camera_id}"
             )
-        kept_cameras[camera_spec.camera_id] = camera
+        kept_cameras[camera_spec.camera_id] = (
+            camera_spec.to_render_camera()
+            if render_spec is not camera_spec
+            else render_camera
+        )
+        if not is_query:
+            frames_rgb[camera_spec.camera_id] = image
 
-    return kept_specs, kept_cameras
+    return kept_specs, kept_cameras, frames_rgb
 
 
 def _run_full_ring_completion(
@@ -1184,9 +1247,18 @@ def _run_full_ring_completion(
     list[Observation],
     list[int],
     dict[int, dict[str, Any]],
+    dict[str, np.ndarray],
 ]:
     """Propagate each half ring from Query, then merge camera-bound evidence."""
     query_spec = session.cameras.get(session.query.query_camera_id)
+    query_render_spec = (
+        scale_camera_spec(query_spec, COMPLETION_MAX_DIMENSION)
+        if virtual_specs
+        and (query_spec.width, query_spec.height)
+        != (virtual_specs[0].width, virtual_specs[0].height)
+        else query_spec
+    )
+    sam_query = _scale_query_for_camera(session.query, query_spec, query_render_spec)
     frame_dir = completion_dir / "frames"
     frame_dir.mkdir()
     mask_folder = (
@@ -1195,10 +1267,9 @@ def _run_full_ring_completion(
         / f"{session.query.object_name}_mask"
     )
     mask_folder.mkdir(parents=True)
-    segframes = mask_folder.parent / f"{session.query.object_name}_segframe"
-    segframes.mkdir()
     merged_specs: list[CameraSpec] = []
     merged_cameras: dict[str, Any] = {}
+    merged_frames_rgb: dict[str, np.ndarray] = {}
     quality: dict[int, dict[str, Any]] = {}
     for name, branch_specs in (
         ("left", virtual_specs[:12]),
@@ -1207,14 +1278,18 @@ def _run_full_ring_completion(
         branch = _create_stage_directory(completion_dir, name)
         frames = branch / "frames"
         frames.mkdir()
-        specs, cameras = _render_completion_frames(
-            session, gaussians, [query_spec, *branch_specs], frames
+        specs, cameras, branch_rgb = _render_completion_frames(
+            session,
+            gaussians,
+            [query_spec, *branch_specs],
+            frames,
+            query_render_spec=query_render_spec,
         )
         mapping = branch / "frame_mapping.json"
         _write_observation_mapping(mapping, f"completion_{name}", specs)
         _release_cuda()
         masks, branch_quality = _call_sam(
-            frames, session.query, session.config.api_url
+            frames, sam_query, session.config.api_url, save_segframes=False
         )
         _freeze_query_anchor(masks, initial, session.query.object_name)
         _write_observation_mapping(mapping, f"completion_{name}", specs, masks)
@@ -1239,6 +1314,8 @@ def _run_full_ring_completion(
             index = len(merged_specs)
             merged_specs.append(spec)
             merged_cameras[spec.camera_id] = cameras[spec.camera_id]
+            if spec.camera_id in branch_rgb:
+                merged_frames_rgb[spec.camera_id] = branch_rgb[spec.camera_id]
             shutil.copy2(
                 frames / f"{local_idx:05d}.jpg", frame_dir / f"{index:05d}.jpg"
             )
@@ -1248,14 +1325,6 @@ def _run_full_ring_completion(
                 mask = (observation.mask > 0).astype(np.uint8)
                 if not cv2.imwrite(str(mask_folder / f"{index:05d}.png"), mask * 255):
                     raise OSError("Could not save merged full-ring mask")
-                rgb = cv2.cvtColor(
-                    cv2.imread(str(frame_dir / f"{index:05d}.jpg")),
-                    cv2.COLOR_BGR2RGB,
-                )
-                _save_rgb(
-                    segframes / f"{index:05d}.jpg",
-                    np.where(mask[..., None], rgb, 255).astype(np.uint8),
-                )
     mapping = completion_dir / "frame_mapping.json"
     _write_observation_mapping(mapping, "completion", merged_specs, mask_folder)
     observations, skipped = _collect_observations(
@@ -1265,7 +1334,14 @@ def _run_full_ring_completion(
         merged_cameras,
         session.config.empty_mask_threshold,
     )
-    return merged_specs, merged_cameras, observations, skipped, quality
+    return (
+        merged_specs,
+        merged_cameras,
+        observations,
+        skipped,
+        quality,
+        merged_frames_rgb,
+    )
 
 
 def _run_completion(
@@ -1281,6 +1357,7 @@ def _run_completion(
     list[Observation],
     list[int],
     dict[int, dict[str, Any]],
+    dict[str, np.ndarray],
 ]:
     """Run either sampling path in one explicit Gaussian rendering domain."""
     if full_ring:
@@ -1290,13 +1367,27 @@ def _run_completion(
     frame_dir = completion_dir / "frames"
     frame_dir.mkdir()
     query_spec = session.cameras.get(session.query.query_camera_id)
-    specs, cameras = _render_completion_frames(
-        session, gaussians, [query_spec, *virtual_specs], frame_dir
+    query_render_spec = (
+        scale_camera_spec(query_spec, COMPLETION_MAX_DIMENSION)
+        if virtual_specs
+        and (query_spec.width, query_spec.height)
+        != (virtual_specs[0].width, virtual_specs[0].height)
+        else query_spec
+    )
+    sam_query = _scale_query_for_camera(session.query, query_spec, query_render_spec)
+    specs, cameras, frames_rgb = _render_completion_frames(
+        session,
+        gaussians,
+        [query_spec, *virtual_specs],
+        frame_dir,
+        query_render_spec=query_render_spec,
     )
     mapping_path = completion_dir / "frame_mapping.json"
     _write_observation_mapping(mapping_path, "completion", specs)
     _release_cuda()
-    masks, quality = _call_sam(frame_dir, session.query, session.config.api_url)
+    masks, quality = _call_sam(
+        frame_dir, sam_query, session.config.api_url, save_segframes=False
+    )
     _freeze_query_anchor(masks, initial, session.query.object_name)
     _write_observation_mapping(mapping_path, "completion", specs, masks)
     observations, skipped = _collect_observations(
@@ -1306,7 +1397,7 @@ def _run_completion(
         cameras,
         session.config.empty_mask_threshold,
     )
-    return specs, cameras, observations, skipped, quality
+    return specs, cameras, observations, skipped, quality, frames_rgb
 
 
 def _apply_boundary_refinement(
@@ -1362,6 +1453,7 @@ def _apply_boundary_refinement(
             _source_model_scope(session.ctx, source_model) as source_scope,
             GaussianModelScope(session.ctx.sh_degree, coarse_file) as coarse_scope,
         ):
+            occlusion_cache: dict[str, np.ndarray] = {}
             abr_asset, abr_info = apply_domain_abr(
                 source_scope.model,
                 coarse_scope.model,
@@ -1373,6 +1465,7 @@ def _apply_boundary_refinement(
                 support_radius,
                 min_compression=session.config.abr_min_compression,
                 tolerance_ratio=session.config.abr_tolerance_ratio,
+                occlusion_cache=occlusion_cache,
             )
             refined_asset, refine_info = refine_foreground_edges(
                 source_scope.model,
@@ -1386,6 +1479,7 @@ def _apply_boundary_refinement(
                 init_scales=abr_asset.scales,
                 steps=session.config.fg_refine_steps,
                 speck_governance=session.config.use_speck_governance,
+                occlusion_cache=occlusion_cache,
             )
             compression_path = out_dir / COMPRESSION_FILENAME
             save_foreground_asset_ply(
@@ -2388,6 +2482,7 @@ def run_arbitrary_view_pipeline(
     prepared_preview: Any = None,
     dino_provider: Any = None,
     source_model: BorrowedGaussianModel | None = None,
+    render_previews: bool = False,
 ) -> dict[str, Any]:
     """Run the 6-stage arbitrary-view segmentation pipeline without training cameras."""
     query.validate()
@@ -2440,7 +2535,10 @@ def run_arbitrary_view_pipeline(
         session.object_support = initial["support"]
 
     full_ring = view_plan.model_up_axis is not None
-    virtual_specs = list(view_plan.cameras)
+    virtual_specs = [
+        scale_camera_spec(camera, COMPLETION_MAX_DIMENSION)
+        for camera in view_plan.cameras
+    ]
     (output_path / "view_plan.json").write_text(
         json.dumps(view_plan.to_dict(), indent=2, ensure_ascii=False),
         encoding="utf-8",
@@ -2470,6 +2568,7 @@ def run_arbitrary_view_pipeline(
                 observations,
                 skipped_masks,
                 sam_quality_by_frame,
+                completion_frames_rgb,
             ) = _run_completion(
                 session,
                 initial,
@@ -2491,9 +2590,14 @@ def run_arbitrary_view_pipeline(
             # Stage 3a: DINO Three-Zone Masks.
             masks_by_id, dino_masks, exempt_masks, dino_info = (
                 _prepare_dino_three_zone_masks(
-                    session, initial, observations, completion_dir
+                    session,
+                    initial,
+                    observations,
+                    completion_dir,
+                    frames_rgb=completion_frames_rgb,
                 )
             )
+            completion_frames_rgb.clear()
             if config.use_dino_local_positive_gate:
                 dino_directory = completion_dir / "dino_local_positive"
                 (dino_directory / "quality.json").write_text(
@@ -2778,7 +2882,11 @@ def run_arbitrary_view_pipeline(
         masks_by_id=curated_masks_by_id,
         virtual_specs_present=bool(virtual_specs),
     )
-    previews = _render_final_previews(session, segment_path, observed_specs)
+    previews = (
+        _render_final_previews(session, segment_path, observed_specs)
+        if render_previews
+        else []
+    )
 
     save_selection(
         output_path,

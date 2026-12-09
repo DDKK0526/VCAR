@@ -251,7 +251,8 @@ def load_masks_from_folder(mask_folder):
 def call_sam_video_segment(frame_folder, first_frame_idx, points, boxes, text=None, object_name=None,
                            background_color=[255, 255, 255], api_url="http://localhost:8000/segment",
                            connect_timeout=SAM_CONNECT_TIMEOUT_SECONDS,
-                           read_timeout=SAM_READ_TIMEOUT_SECONDS):
+                           read_timeout=SAM_READ_TIMEOUT_SECONDS,
+                           save_segframes=True):
     """Call SAM video segmentation API"""
     if object_name is None:
         object_name = "object"
@@ -279,6 +280,7 @@ def call_sam_video_segment(frame_folder, first_frame_idx, points, boxes, text=No
         "frame_folder": frame_folder,
         "annotations": annotations,
         "background_color": background_color,
+        "save_segframes": bool(save_segframes),
     }
 
     # Some managed environments configure HTTP proxies without adding

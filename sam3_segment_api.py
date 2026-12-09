@@ -11,6 +11,7 @@ import sys
 import uvicorn
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 from PIL import Image
@@ -99,6 +100,10 @@ class SegmentRequest(BaseModel):
     annotations: List[ObjectAnnotation]
     output_dir: Optional[str] = None
     background_color: Optional[List[int]] = Field([0, 0, 0])
+    save_segframes: bool = Field(
+        True,
+        description="Whether to composite and save colored segframe overlays alongside masks",
+    )
 
 
 class FrameQuality(BaseModel):
@@ -239,9 +244,6 @@ def process_text_prompts(request: SegmentRequest, frame_names: List[str], annota
     vp.handle_request(
         request={"type": "close_session", "session_id": session_id}
     )
-    torch.cuda.empty_cache()
-    gc.collect()
-
     return video_segments
 
 
@@ -327,8 +329,6 @@ def process_visual_prompts(
     # Clear state and GPU memory
     tp.clear_all_points_in_video(infer_state)
     del infer_state
-    torch.cuda.empty_cache()
-    gc.collect()
     return video_segments
 
 
@@ -372,6 +372,7 @@ async def segment_video(request: SegmentRequest):
         annotations=request.annotations,
         annotation_to_obj_ids=ann2obj,
         background_color=bg_color,
+        save_segframes=request.save_segframes,
     )
     frame_quality = collect_frame_quality(
         video_segments,
@@ -381,7 +382,6 @@ async def segment_video(request: SegmentRequest):
 
     del video_segments
     torch.cuda.empty_cache()
-    gc.collect()
 
     return SegmentResponse(
         success=True,
@@ -424,6 +424,7 @@ def save_segmentation_results(
     annotations: List[ObjectAnnotation],
     annotation_to_obj_ids: Dict[int, List[int]],
     background_color: List[int],
+    save_segframes: bool = True,
 ) -> Dict[str, Dict[str, str]]:
     """Save segmentation results to disk, return path indices"""
     res: Dict[str, Dict[str, str]] = {}
@@ -436,7 +437,17 @@ def save_segmentation_results(
         # Text prompt may produce multiple instances, so we limit it to one for segmentation
         assert len(obj_ids) == 1, "Text prompt should produce only one instance for segmentation"
         name = ann.object_name
-        save_single_object(name, obj_ids[0], frame_folder, frame_names, video_segments, output_dir, background_color, res)
+        save_single_object(
+            name,
+            obj_ids[0],
+            frame_folder,
+            frame_names,
+            video_segments,
+            output_dir,
+            background_color,
+            res,
+            save_segframes=save_segframes,
+        )
     return res
 
 
@@ -449,13 +460,16 @@ def save_single_object(
     output_dir: str,
     background_color: List[int],
     res_dict: Dict,
+    save_segframes: bool = True,
 ):
     obj_dir = os.path.join(output_dir, obj_name)
     mask_dir = os.path.join(obj_dir, f"{obj_name}_mask")
     seg_dir = os.path.join(obj_dir, f"{obj_name}_segframe")
     os.makedirs(mask_dir, exist_ok=True)
-    os.makedirs(seg_dir, exist_ok=True)
+    if save_segframes:
+        os.makedirs(seg_dir, exist_ok=True)
 
+    bg_bgr = np.array([background_color[2], background_color[1], background_color[0]], dtype=np.uint8)
     for idx, fname in tqdm(list(enumerate(frame_names)), desc=f"Saving {obj_name}"):
         if idx not in video_segments:
             continue
@@ -464,21 +478,20 @@ def save_single_object(
             continue
         loc = list(data["obj_ids"]).index(obj_id)
         mask = data["masks"][loc]
+        stem = os.path.splitext(fname)[0]
 
-        # Save mask
-        Image.fromarray((mask * 255).astype(np.uint8)).save(
-            os.path.join(mask_dir, f"{os.path.splitext(fname)[0]}.jpg")
+        # Save binary mask with fast OpenCV encoder
+        cv2.imwrite(
+            os.path.join(mask_dir, f"{stem}.jpg"),
+            (mask.astype(np.uint8) * 255),
         )
 
-        # Save colored segmentation image (RGB)
-        frame = np.array(Image.open(os.path.join(frame_folder, fname)))
-        if frame.ndim == 2:
-            frame = np.repeat(frame[..., None], 3, axis=-1)
-        seg = frame.copy()
-        seg[~mask] = background_color
-        Image.fromarray(seg.astype(np.uint8)).save(
-            os.path.join(seg_dir, f"{os.path.splitext(fname)[0]}.jpg")
-        )
+        # Composite RGB segframe only when requested (e.g. legacy Gradio viewer)
+        if save_segframes:
+            frame_bgr = cv2.imread(os.path.join(frame_folder, fname), cv2.IMREAD_COLOR)
+            if frame_bgr is not None:
+                frame_bgr[~mask] = bg_bgr
+                cv2.imwrite(os.path.join(seg_dir, f"{stem}.jpg"), frame_bgr)
 
     res_dict[obj_name] = {
         "object_folder": obj_dir,
