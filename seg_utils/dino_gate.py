@@ -334,6 +334,40 @@ class DinoLocalPositiveGate:
                 raise ValueError("DINOv3 returned an unexpected spatial patch grid")
             return F.normalize(features.float(), dim=-1)
 
+    def _extract_features_batch(
+        self,
+        items: list[tuple[np.ndarray, tuple[int, int, int, int]]],
+        *,
+        batch_size: int = 32,
+    ) -> torch.Tensor:
+        """Extract L2-normalized patch features for multiple (rgb, crop) views in batches."""
+        if not items:
+            return torch.empty((0, self._grid_size**2, 0), device=self.device)
+        resized = [
+            np.asarray(
+                Image.fromarray(rgb)
+                .crop(crop)
+                .resize((_IMAGE_SIZE, _IMAGE_SIZE), Image.Resampling.BICUBIC)
+            )
+            for rgb, crop in items
+        ]
+        autocast = nullcontext()
+        if self.device.type == "cuda" and torch.cuda.is_bf16_supported():
+            autocast = torch.autocast("cuda", dtype=torch.bfloat16)
+        first_patch = 1 + int(self._model.config.num_register_tokens)
+        chunks: list[torch.Tensor] = []
+        with torch.inference_mode(), autocast:
+            for start in range(0, len(resized), batch_size):
+                batch_np = np.stack(resized[start : start + batch_size], axis=0)
+                pixels = torch.from_numpy(batch_np).to(self.device)
+                pixels = pixels.permute(0, 3, 1, 2).float() / 255.0
+                result = self._model(pixel_values=(pixels - self._mean) / self._std)
+                feats = result.last_hidden_state[:, first_patch:]
+                if feats.shape[1] != self._grid_size**2:
+                    raise ValueError("DINOv3 returned an unexpected spatial patch grid")
+                chunks.append(F.normalize(feats.float(), dim=-1))
+        return torch.cat(chunks, dim=0)
+
     def fit(
         self,
         query_rgb: np.ndarray,
@@ -562,6 +596,142 @@ class DinoLocalPositiveGate:
             }
         )
         return gated, diagnostics
+
+    def filter_masks_batch(
+        self,
+        items: list[tuple[np.ndarray, np.ndarray, CameraSpec]],
+        threshold: float,
+        negative_exempt_threshold: float = DEFAULT_NEG_EXEMPT_THRESHOLD,
+    ) -> list[
+        tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray | None,
+            dict[str, Any] | None,
+            dict[str, Any],
+        ]
+    ]:
+        """Batched equivalent of ``filter_mask`` across multiple supplemental views.
+
+        Returns per-view ``(gated_u8, exempt_u8, full_prob, view_patches, diagnostics)``.
+        """
+        if not np.isfinite(threshold) or not 0 <= threshold <= 1:
+            raise ValueError("DINO positive threshold must be between 0 and 1")
+        if (
+            not np.isfinite(negative_exempt_threshold)
+            or not 0 <= negative_exempt_threshold <= 1
+        ):
+            raise ValueError("DINO negative-exempt threshold must be between 0 and 1")
+
+        results: list[
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray | None,
+                dict[str, Any] | None,
+                dict[str, Any],
+            ]
+            | None
+        ] = [None] * len(items)
+        pending_idx: list[int] = []
+        pending_inputs: list[tuple[np.ndarray, tuple[int, int, int, int]]] = []
+        pending_meta: list[
+            tuple[np.ndarray, np.ndarray, CameraSpec, tuple[int, int, int, int], int, dict[str, Any]]
+        ] = []
+
+        for idx, (rgb_in, mask_in, camera) in enumerate(items):
+            rgb, gated = _validate_arrays(rgb_in, mask_in, camera)
+            original_count = int(np.count_nonzero(gated))
+            exempt_zero = np.zeros_like(gated, dtype=np.uint8)
+            diagnostics: dict[str, Any] = {
+                "status": "skipped",
+                "version": DINO_GATE_VERSION,
+                "threshold": threshold,
+                "negative_exempt_threshold": float(negative_exempt_threshold),
+                "original_mask_pixels": original_count,
+                "removed_mask_pixels": 0,
+                "exempt_mask_pixels": 0,
+                "crop": None,
+            }
+            if getattr(camera, "source", None) == "query":
+                diagnostics["reason"] = "trusted_query"
+                results[idx] = (gated, exempt_zero, None, None, diagnostics)
+                continue
+            if self._head is None or self._support is None:
+                diagnostics["reason"] = self._fit_diagnostics.get("reason", "not_fitted")
+                results[idx] = (gated, exempt_zero, None, None, diagnostics)
+                continue
+            crop = _crop_bounds(camera, self._support)
+            if crop is None:
+                diagnostics["reason"] = "trusted_support_outside_view"
+                results[idx] = (gated, exempt_zero, None, None, diagnostics)
+                continue
+
+            pending_idx.append(idx)
+            pending_inputs.append((rgb, crop))
+            pending_meta.append((rgb, gated, camera, crop, original_count, diagnostics))
+
+        if pending_inputs:
+            features_batch = self._extract_features_batch(pending_inputs)
+            with torch.inference_mode():
+                probs_batch = torch.sigmoid(self._head(features_batch)).view(
+                    len(pending_inputs), 1, self._grid_size, self._grid_size
+                )
+            for bi, orig_idx in enumerate(pending_idx):
+                _, gated, camera, crop, original_count, diagnostics = pending_meta[bi]
+                raw_bool = gated > 0
+                x0, y0, x1, y1 = crop
+                prob_grid = probs_batch[bi : bi + 1]
+                view_patches = {
+                    "crop": np.asarray(crop),
+                    "image_size": np.asarray([camera.width, camera.height]),
+                    "scores": prob_grid[0, 0].cpu().numpy().copy(),
+                    "threshold": np.asarray(threshold),
+                    "exempt_threshold": np.asarray(negative_exempt_threshold),
+                }
+                with torch.inference_mode():
+                    crop_prob = (
+                        F.interpolate(
+                            prob_grid,
+                            size=(y1 - y0, x1 - x0),
+                            mode="bilinear",
+                            align_corners=False,
+                        )[0, 0]
+                        .cpu()
+                        .numpy()
+                    )
+                full_prob = np.zeros((camera.height, camera.width), dtype=np.float32)
+                full_prob[y0:y1, x0:x1] = crop_prob
+
+                crop_mask = gated[y0:y1, x0:x1]
+                evaluated_count = int(np.count_nonzero(crop_mask))
+                crop_mask[crop_prob <= threshold] = 0
+                retained_count = int(np.count_nonzero(gated))
+
+                exempt_bool = np.zeros_like(raw_bool, dtype=bool)
+                exempt_bool[y0:y1, x0:x1] = (~raw_bool[y0:y1, x0:x1]) & (
+                    crop_prob >= float(negative_exempt_threshold)
+                )
+                exempt_u8 = exempt_bool.astype(np.uint8) * 255
+                exempt_count = int(exempt_bool.sum())
+
+                diagnostics.update(
+                    {
+                        "status": "ready",
+                        "crop": list(crop),
+                        "crop_pixel_fraction": (x1 - x0)
+                        * (y1 - y0)
+                        / (camera.width * camera.height),
+                        "evaluated_mask_pixels": evaluated_count,
+                        "evaluated_mask_fraction": evaluated_count / max(original_count, 1),
+                        "retained_mask_pixels": retained_count,
+                        "removed_mask_pixels": original_count - retained_count,
+                        "exempt_mask_pixels": exempt_count,
+                    }
+                )
+                results[orig_idx] = (gated, exempt_u8, full_prob, view_patches, diagnostics)
+
+        return [item for item in results if item is not None]
 
     def save_patch_diagnostics(self, path: Path, *, training: bool = False) -> None:
         """Persist the evaluated grid; absent crops must never look like background."""

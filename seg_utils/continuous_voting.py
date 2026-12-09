@@ -181,7 +181,7 @@ def save_cache(path: str | Path, binding: dict[str, Any], **arrays: Any) -> None
     ) as stream:
         temporary = Path(stream.name)
         try:
-            np.savez_compressed(
+            np.savez(
                 stream,
                 version=1,
                 binding=json.dumps(binding, sort_keys=True),
