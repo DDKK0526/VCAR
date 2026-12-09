@@ -10,7 +10,7 @@
 
 ## News
 
-> [2026-12-07] **Arbitrary-view segmentation & removal update**: Upgraded the six-stage arbitrary-view segmentation and removal pipeline with a faster 26-view general preset, artifact-aware view curation, DINO three-zone gating, hidden-background stripping, automatic foreground edge refinement, and two-stage post-removal background remnant cleanup for exporting both the extracted object and cleaned scene. Try the updated [interactive interface](#interactive-segmentation)!
+> [2026-12-09] **Arbitrary-view segmentation & removal update**: Upgraded the arbitrary-view segmentation and removal pipeline with a faster 26-view general preset, pose-gated soft view weighting, DINO three-zone gating, single-pass hidden-background stripping, automatic foreground edge refinement, and unified post-removal background remnant cleanup for exporting both the extracted object and cleaned scene. Try the updated [interactive interface](#interactive-segmentation)!
 
 > [2026-11-05] **Interactive segmentation**: Building on VCAR, we introduce an arbitrary-view interactive extension. Load only a 3DGS PLY, choose a view and annotate an object to extract its Gaussians. Welcome to try the [interactive interface](#interactive-segmentation) and share your feedback through [GitHub Issues](https://github.com/DDKK0526/VCAR/issues)!
 
@@ -62,7 +62,7 @@ Open [http://localhost:8080](http://localhost:8080) to choose a view, annotate t
 
 Two segmentation presets are available (frame counts include Query):
 
-- **General (six-face)**: for general objects such as furniture, tabletop items and statues. Uses six-face sampling with 26 frames by default, screens views for rendering artifacts, and automatically refines foreground edges.
+- **General (six-face)**: for general objects such as furniture, tabletop items and statues. Uses six-face sampling with 26 frames by default, applies pose-gated soft view weighting, and automatically refines foreground edges.
 - **Large building (ring & contour prune)**: for buildings and stadiums. Uses two half-rings with 25 frames and falls back to six-face sampling with the same frame budget when Query directions are unsuitable; automatic foreground edge refinement is off by default.
 
 Set **Map up axis**, navigate with **WASD/QE** and mouse dragging, then click **Freeze View**. Add point or box prompts (hold **Shift** to draw a box), check the green Query mask, select a preset and click **Segment**. Text prompts are also supported separately from point/box prompts.
@@ -78,12 +78,12 @@ Defaults below refer to a new session. Frame counts include Query; spatial lengt
 | **SAM predicted-IoU threshold** | 0.50 | Minimum SAM quality score for a supplemental mask. |
 | **DINO foreground check** | On | Checks supplemental SAM masks with a classifier fitted to the Query. Pixels can contribute foreground evidence, contribute background evidence or abstain. |
 | **DINO positive threshold** / **DINO negative-exempt threshold** | 0.50 / 0.85 | Inside the SAM mask, a DINO score above 0.50 confirms foreground. Outside it, a score of at least 0.85 lets a pixel abstain from background voting. |
-| **Foreground contribution threshold** | 0.70 | Minimum foreground share of the combined foreground and background evidence for a Gaussian to enter the initial foreground. |
-| **Strip hidden & overflowing background** | On | Removes Gaussians from the foreground when they are buried under visible surfaces or project outside the target in multiple unobstructed views. |
+| **Pose-gated soft view weighting** | On | In six-face sampling, excludes steep upward and severely occluded views, and weights retained views by full-scene visibility and DINO consistency for voting and fit-view selection. |
+| **Foreground contribution threshold** | 0.70 | Minimum weighted foreground share of the combined foreground and background evidence for a Gaussian to enter the initial foreground. |
+| **Strip hidden & overflowing background** | On | Runs a single-pass exposure-spill check to remove Gaussians buried under visible surfaces or projecting outside the target in multiple unobstructed views. |
 | **Run edge refinement automatically** / **Joint fine-tune steps** | General on, Building off / 40 | Applies axis-aware boundary compression, then adjusts boundary scales and opacities. Set the step count to 0 for compression alone. |
 | **Minimum scale ratio** / **Overflow view tolerance** | 0.40 / 0.70 | Sets the minimum scale retained during analytic compression and the fraction of visible views in which a Gaussian must overflow the mask to trigger compression. |
-| **Enable exposure cleanup (Stage 1)** | On | Hides the foreground and checks which newly visible Gaussians still belong to the object. |
-| **Enable inpaint contour prune (Stage 2)** / **Contour prune steps** | On / 160 | Checks for remaining object outlines and contact shadows when producing the scene with the object removed. |
+| **Enable unified background cleanup** / **Contour prune steps** | On / 160 | Hides the foreground, peels newly exposed interior object Gaussians on shared fit views, and prunes remaining outlines and contact shadows. |
 | **Save background PLY** | Off | Also writes the cleaned scene to `background.ply`. The background preview is available in either setting. |
 
 Under **Spatial support & cameras**, the defaults use a mask weight of 0.75 for depth estimation, 90% weighted coverage for the support radius, and the depth-adjusted center **T** with the projection-adjusted radius **r**. **Analyze result** opens the saved camera plan.

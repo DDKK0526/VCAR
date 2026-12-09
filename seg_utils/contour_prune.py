@@ -1155,3 +1155,113 @@ def run_inpaint_contour_prune(
         **bake_info,
     )
     return pruned, final_deletion, info
+
+
+def run_geometric_interior_peel(
+    model: Any,
+    coarse_indices: np.ndarray,
+    foreground_indices: np.ndarray,
+    fit_observations: list[Any] | tuple[Any, ...],
+    masks_by_id: dict[str, Any],
+    target: np.ndarray,
+    *,
+    min_foreground_share: float = 0.90,
+    min_positive_view_separation_degrees: float = 30.0,
+    background_view_separation_degrees: float = 30.0,
+    min_contribution: float = 1e-4,
+    max_dimension: int = DEFAULT_TRAIN_MAX_DIM,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Peel newly-exposed interior coarse Gaussians on the shared fit_observations."""
+    from seg_utils.ownership import OpacityMaskedModel, separated_views
+    from seg_utils.render_utils import _render_pixel_contributions
+    from seg_utils.view_curation import get_observation_camera
+
+    t0 = perf_counter()
+    coarse = np.unique(np.asarray(coarse_indices, dtype=np.int64))
+    fg = np.unique(np.asarray(foreground_indices, dtype=np.int64))
+    target_f64 = np.asarray(target, dtype=np.float64)
+    peel_ids = np.empty(0, dtype=np.int64)
+
+    info: dict[str, Any] = {
+        "enabled": True,
+        "applied": False,
+        "policy": "shared_fit_view_peel",
+        "extra_gaussians": 0,
+        "camera_ids": [],
+        "seconds": 0.0,
+    }
+    if not coarse.size or not fg.size or len(fit_observations) < 2:
+        info["reason"] = "insufficient_inputs"
+        info["seconds"] = round(perf_counter() - t0, 3)
+        return peel_ids, info
+
+    directions_list: list[np.ndarray] = []
+    scaled_cams: list[CameraSpec] = []
+    weights_list: list[np.ndarray] = []
+    cam_ids: list[str] = []
+    for obs in fit_observations:
+        spec = get_observation_camera(obs)
+        tz_raw = masks_by_id.get(obs.camera_id)
+        if tz_raw is None:
+            continue
+        vec = spec.position.astype(np.float64) - target_f64
+        norm = float(np.linalg.norm(vec))
+        if not np.isfinite(norm) or norm <= 1e-8:
+            continue
+        cam_s = scale_camera_spec(spec, max_dimension)
+        tz = tz_raw.resize(cam_s.width, cam_s.height)
+        fg_w = tz.allowed_foreground.astype(np.float32)
+        bg_w = (
+            tz.negative.astype(np.float32)
+            if tz.allows_negative
+            else np.zeros((cam_s.height, cam_s.width), dtype=np.float32)
+        )
+        directions_list.append(vec / norm)
+        scaled_cams.append(cam_s)
+        weights_list.append(np.stack([fg_w, bg_w], axis=-1))
+        cam_ids.append(obs.camera_id)
+
+    info["camera_ids"] = cam_ids
+    if len(scaled_cams) < 2:
+        info["reason"] = "insufficient_views"
+        info["seconds"] = round(perf_counter() - t0, 3)
+        return peel_ids, info
+
+    dirs = np.asarray(directions_list, dtype=np.float64)
+    fg_t = torch.as_tensor(fg, dtype=torch.long, device=model.get_xyz.device)
+    hidden_model = OpacityMaskedModel(model, fg_t)
+    n_c = len(coarse)
+    n_v = len(scaled_cams)
+    before = np.empty((n_c, n_v, 2), dtype=np.float32)
+    after = np.empty((n_c, n_v, 2), dtype=np.float32)
+    for vi, (cam_s, w_img) in enumerate(zip(scaled_cams, weights_list)):
+        b_all = _render_pixel_contributions(model, cam_s, w_img).detach().cpu().numpy()
+        a_all = _render_pixel_contributions(hidden_model, cam_s, w_img).detach().cpu().numpy()
+        before[:, vi, :] = b_all[coarse]
+        after[:, vi, :] = a_all[coarse]
+
+    eligible = ~np.isin(coarse, fg)
+    pos = after[..., 0].sum(axis=1, dtype=np.float64)
+    neg = after[..., 1].sum(axis=1, dtype=np.float64)
+    fg_share = pos / np.maximum(pos + neg, 1e-12)
+    gain = np.maximum(after[..., 0] - before[..., 0], 0.0).sum(axis=1, dtype=np.float64)
+    pos_sep = separated_views(
+        after[..., 0] >= min_contribution, dirs, min_positive_view_separation_degrees
+    )
+    bg_prot = separated_views(
+        before[..., 1] >= min_contribution, dirs, background_view_separation_degrees
+    )
+    selected_local = np.flatnonzero(
+        eligible
+        & (fg_share >= min_foreground_share)
+        & (gain > min_contribution)
+        & pos_sep
+        & (~bg_prot)
+    )
+    peel_ids = coarse[selected_local]
+    info.update(
+        applied=True,
+        extra_gaussians=int(len(peel_ids)),
+        seconds=round(perf_counter() - t0, 3),
+    )
+    return peel_ids, info

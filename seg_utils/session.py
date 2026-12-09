@@ -17,10 +17,6 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from seg_utils.camera_registry import CameraRegistry
-from seg_utils.ownership import (
-    DEFAULT_FOREGROUND_SHARE,
-    DEFAULT_POSITIVE_VIEW_SEPARATION_DEGREES,
-)
 
 
 @dataclass(frozen=True)
@@ -91,12 +87,7 @@ class ArbitraryViewConfig:
     abr_tolerance_ratio: float = 0.7
     use_speck_governance: bool = True
 
-    # Stage 6: Two-stage background remnant cleanup (Exposure + Inpaint Contour Prune).
-    use_ownership: bool = True
-    ownership_min_foreground_share: float = DEFAULT_FOREGROUND_SHARE
-    ownership_min_positive_view_separation_degrees: float = (
-        DEFAULT_POSITIVE_VIEW_SEPARATION_DEGREES
-    )
+    # Stage 6: Unified background remnant cleanup (shared-fit-view peel + contour prune).
     use_inpaint_contour_prune: bool = True
     contour_prune_steps: int = 160
     use_deep_contour_cleanup: bool = True
@@ -129,8 +120,6 @@ class ArbitraryViewConfig:
             ("depth_mask_weight", 1.0),
             ("projection_radius_scale", 3.0),
             ("target_depth_scale", 2.0),
-            ("ownership_min_foreground_share", 1.0),
-            ("ownership_min_positive_view_separation_degrees", 180.0),
         ):
             value = getattr(self, name)
             if (
@@ -148,7 +137,6 @@ class ArbitraryViewConfig:
             "use_hidden_bg_filter",
             "auto_boundary_refinement",
             "use_speck_governance",
-            "use_ownership",
             "use_inpaint_contour_prune",
             "use_deep_contour_cleanup",
             "contour_prune_early_stop",

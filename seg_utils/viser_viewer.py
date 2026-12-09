@@ -379,8 +379,8 @@ class InteractiveSegmentationViewer:
                     initial_value="General (six-face)",
                 )
                 preset_hint = client.gui.add_markdown(
-                    "General: six-face completion with artifact-aware directional curation, "
-                    "DINO three-zone voting, hidden-BG filter, 40-step edge refinement, and two-stage BG cleanup."
+                    "General: six-face completion with pose-gated soft view weighting, "
+                    "DINO three-zone voting, single-pass hidden-BG filter, 40-step edge refinement, and unified BG cleanup."
                 )
                 enable_completion = client.gui.add_checkbox(
                     "Enable multi-view completion",
@@ -394,11 +394,11 @@ class InteractiveSegmentationViewer:
                     initial_value=ArbitraryViewConfig.completion_views,
                 )
                 use_view_curation = client.gui.add_checkbox(
-                    "Artifact & directional view curation",
+                    "Pose-gated soft view weighting",
                     initial_value=ArbitraryViewConfig.use_view_curation,
                     hint=(
-                        "Drop bottom views (el < -15 deg) and coarse-artifact-dominated views, "
-                        "and concentrate fit views in clean viewing directions."
+                        "Drop steep upward views (el < -15 deg) and severely occluded views, "
+                        "and weight retained views by full-scene visibility and DINO consistency."
                     ),
                 )
                 use_dino_local_positive_gate = client.gui.add_checkbox(
@@ -538,31 +538,10 @@ class InteractiveSegmentationViewer:
             with client.gui.add_folder(
                 "Background Remnant Cleanup", expand_by_default=False
             ):
-                use_ownership = client.gui.add_checkbox(
-                    "Enable exposure cleanup (Stage 1)",
-                    initial_value=ArbitraryViewConfig.use_ownership,
-                    hint="Remove coarse-pool remnants newly exposed inside foreground masks after hiding the object.",
-                )
-                ownership_min_foreground_share = client.gui.add_slider(
-                    "Minimum foreground exposure share",
-                    min=0.0,
-                    max=1.0,
-                    step=0.01,
-                    initial_value=ArbitraryViewConfig.ownership_min_foreground_share,
-                )
-                ownership_min_positive_view_separation_degrees = (
-                    client.gui.add_slider(
-                        "Minimum view separation (deg)",
-                        min=0.0,
-                        max=180.0,
-                        step=1.0,
-                        initial_value=ArbitraryViewConfig.ownership_min_positive_view_separation_degrees,
-                    )
-                )
                 use_inpaint_contour_prune = client.gui.add_checkbox(
-                    "Enable inpaint contour prune (Stage 2)",
+                    "Enable unified background cleanup",
                     initial_value=ArbitraryViewConfig.use_inpaint_contour_prune,
-                    hint="Run fast 3-layer depth-slab inpaint-guided pruning to clean outer contours and contact shadows.",
+                    hint="Run shared-fit-view geometric interior peel + fast 3-layer depth-slab contour pruning.",
                 )
                 contour_prune_steps = client.gui.add_slider(
                     "Contour prune steps",
@@ -628,9 +607,6 @@ class InteractiveSegmentationViewer:
             "voting_threshold": voting_threshold,
             "use_hidden_bg_filter": use_hidden_bg_filter,
             "voting_status": voting_status,
-            "use_ownership": use_ownership,
-            "ownership_min_foreground_share": ownership_min_foreground_share,
-            "ownership_min_positive_view_separation_degrees": ownership_min_positive_view_separation_degrees,
             "use_inpaint_contour_prune": use_inpaint_contour_prune,
             "contour_prune_steps": contour_prune_steps,
             "use_deep_contour_cleanup": use_deep_contour_cleanup,
@@ -694,13 +670,6 @@ class InteractiveSegmentationViewer:
                 handles["abr_min_compression"].value = ArbitraryViewConfig.abr_min_compression
                 handles["abr_tolerance_ratio"].value = ArbitraryViewConfig.abr_tolerance_ratio
                 handles["use_speck_governance"].value = True
-                handles["use_ownership"].value = ArbitraryViewConfig.use_ownership
-                handles["ownership_min_foreground_share"].value = (
-                    ArbitraryViewConfig.ownership_min_foreground_share
-                )
-                handles["ownership_min_positive_view_separation_degrees"].value = (
-                    ArbitraryViewConfig.ownership_min_positive_view_separation_degrees
-                )
                 handles["use_inpaint_contour_prune"].value = True
                 handles["contour_prune_steps"].value = 160
                 handles["use_deep_contour_cleanup"].value = True
@@ -708,12 +677,12 @@ class InteractiveSegmentationViewer:
                 handles["sam_predicted_iou_threshold"].value = 0.50
                 handles["preset_hint"].content = (
                     "Large building: bidirectional ring completion, DINO three-zone voting, "
-                    "hidden-BG filter, and two-stage BG contour prune (160 steps). "
+                    "single-pass hidden-BG filter, and unified BG cleanup (160 steps). "
                     "Uses **Map up axis**; elevated queries fall back to six faces. "
                     "Edge refinement is off by default. Changes require **Rerun segmentation**."
                     if building
-                    else "General: six-face completion with artifact-aware directional curation, "
-                    "DINO three-zone voting, hidden-BG filter, 40-step edge refinement, and two-stage BG cleanup."
+                    else "General: six-face completion with pose-gated soft view weighting, "
+                    "DINO three-zone voting, single-pass hidden-BG filter, 40-step edge refinement, and unified BG cleanup."
                 )
                 self._sync_completion_controls_unlocked(session)
 
@@ -1305,13 +1274,6 @@ class InteractiveSegmentationViewer:
             abr_min_compression=float(handles["abr_min_compression"].value),
             abr_tolerance_ratio=float(handles["abr_tolerance_ratio"].value),
             use_speck_governance=bool(handles["use_speck_governance"].value),
-            use_ownership=bool(handles["use_ownership"].value),
-            ownership_min_foreground_share=float(
-                handles["ownership_min_foreground_share"].value
-            ),
-            ownership_min_positive_view_separation_degrees=float(
-                handles["ownership_min_positive_view_separation_degrees"].value
-            ),
             use_inpaint_contour_prune=bool(
                 handles["use_inpaint_contour_prune"].value
             ),
@@ -1588,7 +1550,7 @@ class InteractiveSegmentationViewer:
             signed = info.get("signed_view_count", 0)
             views = len(info.get("camera_ids", ()))
             parts.append(
-                f"Exposure removed (Stage 1): {own_cnt:,} (views: {views}, signed: {signed})"
+                f"Interior peel removed: {own_cnt:,} (views: {views}, signed: {signed})"
             )
         else:
             reason = None if info is None else info.get("reason")
@@ -1606,10 +1568,10 @@ class InteractiveSegmentationViewer:
             ext = float(contour_info.get("worst_external_change", 0.0))
             st = int(contour_info.get("steps_run", contour_info.get("steps", 0)))
             parts.append(
-                f"Contour prune removed (Stage 2): {cp_cnt:,} (steps: {st}, ext change: {ext:.4f})"
+                f"Contour prune removed: {cp_cnt:,} (steps: {st}, ext change: {ext:.4f})"
             )
         elif contour_info and not contour_info.get("enabled", True):
-            parts.append("Contour prune (Stage 2) is off.")
+            parts.append("Unified background cleanup is off.")
 
         if (info and info.get("applied")) or (
             contour_info and contour_info.get("applied")
@@ -1637,13 +1599,6 @@ class InteractiveSegmentationViewer:
         available = state is not None and session.result_path is not None
         if not available:
             self._set_ownership_status(session, None, None)
-        session.handles["use_ownership"].disabled = session.busy
-        session.handles["ownership_min_foreground_share"].disabled = (
-            session.busy
-        )
-        session.handles[
-            "ownership_min_positive_view_separation_degrees"
-        ].disabled = session.busy
         session.handles["use_inpaint_contour_prune"].disabled = session.busy
         prune_on = bool(session.handles["use_inpaint_contour_prune"].value)
         session.handles["contour_prune_steps"].disabled = (
@@ -1703,15 +1658,6 @@ class InteractiveSegmentationViewer:
             voting_threshold = float(session.handles["voting_threshold"].value)
             use_hidden_bg = bool(session.handles["use_hidden_bg_filter"].value)
             if action == "ownership":
-                use_ownership = bool(session.handles["use_ownership"].value)
-                min_foreground_share = float(
-                    session.handles["ownership_min_foreground_share"].value
-                )
-                min_positive_view_separation_degrees = float(
-                    session.handles[
-                        "ownership_min_positive_view_separation_degrees"
-                    ].value
-                )
                 use_contour_prune = bool(
                     session.handles["use_inpaint_contour_prune"].value
                 )
@@ -1735,7 +1681,7 @@ class InteractiveSegmentationViewer:
 
         action_label = {
             "voting": "Updating continuous voting & hidden-BG filter; resetting edge refinement",
-            "ownership": "Updating two-stage background cleanup for the current foreground",
+            "ownership": "Updating unified background cleanup for the current foreground",
             "abr": "Applying foreground edge refinement from the baseline F1",
             "remove_abr": "Restoring the unrefined foreground baseline F1",
         }.get(action)
@@ -1762,9 +1708,6 @@ class InteractiveSegmentationViewer:
                 elif action == "ownership":
                     result = update_arbitrary_ownership(
                         state,
-                        enabled=use_ownership,
-                        min_foreground_share=min_foreground_share,
-                        min_positive_view_separation_degrees=min_positive_view_separation_degrees,
                         use_inpaint_contour_prune=use_contour_prune,
                         contour_prune_steps=contour_steps,
                         use_deep_contour_cleanup=deep_cleanup,

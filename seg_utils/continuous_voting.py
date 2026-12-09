@@ -47,6 +47,8 @@ def aggregate(
     negative_views: np.ndarray | list[bool],
     veto_or_threshold: np.ndarray | float | None = None,
     threshold: float | None = None,
+    *,
+    view_weights: np.ndarray | list[float] | None = None,
 ) -> ContinuousSelection:
     """Accumulate per-view float32 masses in float64 without visibility gating."""
     evidence = np.asarray(evidence)
@@ -80,13 +82,25 @@ def aggregate(
     if not np.isfinite(evidence).all() or (evidence < 0).any():
         raise ValueError("Continuous contributions must be finite and non-negative")
 
+    if view_weights is None:
+        weights = np.ones(evidence.shape[1], dtype=np.float64)
+    else:
+        weights = np.asarray(view_weights, dtype=np.float64)
+        if weights.shape != (evidence.shape[1],):
+            raise ValueError("Continuous view_weights must match evidence view count")
+        if not np.isfinite(weights).all() or (weights < 0).any():
+            raise ValueError("Continuous view_weights must be finite and non-negative")
+
     positive = np.zeros(len(evidence), dtype=np.float64)
     negative = np.zeros(len(evidence), dtype=np.float64)
     for column in range(evidence.shape[1]):
+        weight = float(weights[column])
+        if weight <= 0.0:
+            continue
         allowed_fg, visible, gated_pos = evidence[:, column, :].T
-        positive += np.minimum(gated_pos, visible)
+        positive += weight * np.minimum(gated_pos, visible)
         if negative_views[column]:
-            negative += np.maximum(visible - allowed_fg, 0.0)
+            negative += weight * np.maximum(visible - allowed_fg, 0.0)
 
     mass = positive + negative
     valid = mass > EPSILON

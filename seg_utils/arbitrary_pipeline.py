@@ -27,10 +27,13 @@ import numpy as np
 import torch
 
 from gaussiansplatting.scene.gaussian_model import GaussianModel
-from seg_utils import continuous_voting, ownership
+from seg_utils import continuous_voting
 from seg_utils.camera_registry import CameraRegistry
 from seg_utils.camera_types import CameraSpec
-from seg_utils.contour_prune import run_inpaint_contour_prune
+from seg_utils.contour_prune import (
+    run_geometric_interior_peel,
+    run_inpaint_contour_prune,
+)
 from seg_utils.dino_gate import (
     DEFAULT_NEG_EXEMPT_THRESHOLD,
     ThreeZoneMask,
@@ -91,14 +94,6 @@ BACKGROUND_FILENAME = "background.ply"
 EVIDENCE_MAX_DIMENSION = 1024
 
 
-@dataclass
-class _OwnershipEvidenceCache:
-    """Retain one result's rendered ownership evidence on the CPU."""
-
-    binding: dict[str, Any] | None = None
-    evidence: ownership.ExposureEvidence | None = None
-
-
 @dataclass(frozen=True)
 class ArbitraryPostprocessState:
     """In-memory bindings needed to tune one completed Viser result."""
@@ -111,12 +106,7 @@ class ArbitraryPostprocessState:
     fit_observations: tuple[Observation, ...] = ()
     evidence_path: Optional[Path] = None
     votes_path: Optional[Path] = None
-    ownership_views: tuple[ownership.OwnershipView, ...] = ()
-    ownership_cache: _OwnershipEvidenceCache = field(
-        default_factory=_OwnershipEvidenceCache,
-        compare=False,
-        repr=False,
-    )
+    view_weights_by_id: dict[str, float] = field(default_factory=dict)
 
     def resolve_baseline_path(self, params: dict[str, Any] | None = None) -> Path:
         """Resolve a revision's baseline, with a fallback for legacy results."""
@@ -960,14 +950,22 @@ def _continuous_selection(
     evidence: np.ndarray,
     observations: list[Observation] | tuple[Observation, ...],
     threshold: float,
+    *,
+    view_weights_by_id: dict[str, float] | None = None,
 ) -> continuous_voting.ContinuousSelection:
     negative_views = [
         item.vote_mode != "rendered_positive_only" for item in observations
     ]
+    view_weights = (
+        [float(view_weights_by_id.get(item.camera_id, 1.0)) for item in observations]
+        if view_weights_by_id
+        else None
+    )
     return continuous_voting.aggregate(
         evidence,
         negative_views,
         threshold=threshold,
+        view_weights=view_weights,
     )
 
 
@@ -1599,61 +1597,42 @@ def _save_result_params(
     _write_json_atomic(out_dir / PARAMS_FILENAME, params)
 
 
-def _ownership_selection(
+def _geometric_peel_selection(
     ctx: Any,
     config: ArbitraryViewConfig,
     coarse: np.ndarray,
     foreground: np.ndarray,
-    views: tuple[ownership.OwnershipView, ...],
+    fit_observations: tuple[Observation, ...] | list[Observation],
+    masks_by_id: dict[str, ThreeZoneMask] | None,
+    planning_target: np.ndarray,
     source_model: BorrowedGaussianModel | None,
-    *,
-    cache: _OwnershipEvidenceCache | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Stage 6a: Select additional newly-exposed coarse rows after hiding foreground."""
-    min_share = config.ownership_min_foreground_share
-    min_angle = config.ownership_min_positive_view_separation_degrees
-    info: dict[str, Any] = {
-        "enabled": config.use_ownership,
-        "applied": False,
-        "extra_gaussians": 0,
-        "min_foreground_share": min_share,
-        "min_positive_view_separation_degrees": min_angle,
-        "camera_ids": [view.camera.camera_id for view in views],
-        "signed_view_count": sum(bool(view.weights[..., 1].any()) for view in views),
-        "evidence_reused": False,
-    }
-    extra = np.empty(0, dtype=np.int64)
-    if not config.use_ownership:
-        info["reason"] = "disabled"
-    elif not ownership.has_separated_positives(views, min_angle):
-        info["reason"] = "insufficient_views"
-    else:
-        candidates = np.setdiff1d(coarse, foreground)
-        if not candidates.size or not foreground.size:
-            info["reason"] = "no_candidates"
-            return extra, info
-        evidence = None
-        if cache is not None:
-            binding = {
-                "source": continuous_voting.file_identity(_original_ply_path(ctx)),
-                "foreground": continuous_voting.array_digest(foreground),
-                "candidates": continuous_voting.array_digest(candidates),
-                "views": id(views),
-            }
-            if cache.binding == binding:
-                evidence = cache.evidence
-        if evidence is None:
-            with _source_model_scope(ctx, source_model) as source:
-                evidence = ownership.render_exposure_evidence(
-                    source.model, foreground, candidates, views
-                )
-            if cache is not None:
-                cache.binding, cache.evidence = binding, evidence
-        else:
-            info["evidence_reused"] = True
-        extra = candidates[evidence.select(min_share, min_angle)]
-        info.update(applied=True, extra_gaussians=len(extra))
-    return extra, info
+    """Stage 6a: Peel newly-exposed interior coarse Gaussians on shared fit views."""
+    if not config.use_inpaint_contour_prune:
+        return np.empty(0, dtype=np.int64), {
+            "enabled": False,
+            "applied": False,
+            "policy": "shared_fit_view_peel",
+            "extra_gaussians": 0,
+            "reason": "disabled",
+        }
+    if not masks_by_id or len(fit_observations) < 2 or not len(coarse) or not len(foreground):
+        return np.empty(0, dtype=np.int64), {
+            "enabled": True,
+            "applied": False,
+            "policy": "shared_fit_view_peel",
+            "extra_gaussians": 0,
+            "reason": "insufficient_views",
+        }
+    with _source_model_scope(ctx, source_model) as source:
+        return run_geometric_interior_peel(
+            source.model,
+            coarse,
+            foreground,
+            fit_observations,
+            masks_by_id,
+            planning_target,
+        )
 
 
 def _contour_prune_selection(
@@ -1747,12 +1726,11 @@ def _run_background_cleanup_stages(
     coarse_indices: np.ndarray,
     foreground_indices: np.ndarray,
     edge_pruned_indices: np.ndarray,
-    ownership_views: tuple[ownership.OwnershipView, ...],
     fit_observations: tuple[Observation, ...] | list[Observation],
     planning_target: Any,
     source_model: BorrowedGaussianModel | None,
     *,
-    cache: _OwnershipEvidenceCache | None = None,
+    masks_by_id: dict[str, ThreeZoneMask] | None = None,
     virtual_specs_present: bool = True,
     target_dir: Path | None = None,
 ) -> tuple[
@@ -1763,27 +1741,40 @@ def _run_background_cleanup_stages(
     dict[str, int],
     str | None,
 ]:
-    """Run Ownership -> ContourPrune -> background export in a single shared order."""
-    extra, ownership_info = _ownership_selection(
-        session.ctx,
-        session.config,
-        coarse_indices,
-        foreground_indices,
-        ownership_views,
-        source_model,
-        cache=cache,
-    )
+    """Run unified Exposure Peel + ContourPrune on shared fit views and export background."""
+    target_np = np.asarray(planning_target, dtype=np.float64)
     if virtual_specs_present:
+        eff_masks = masks_by_id
+        if eff_masks is None and len(fit_observations):
+            eff_masks, _, _ = _saved_three_zone_masks(session, fit_observations)
+        extra, ownership_info = _geometric_peel_selection(
+            session.ctx,
+            session.config,
+            coarse_indices,
+            foreground_indices,
+            fit_observations,
+            eff_masks,
+            target_np,
+            source_model,
+        )
         contour_pruned, contour_info = _contour_prune_selection(
             session.ctx,
             session.config,
             foreground_indices,
             extra,
             fit_observations,
-            np.asarray(planning_target, dtype=np.float64),
+            target_np,
             source_model,
         )
     else:
+        extra = np.empty(0, dtype=np.int64)
+        ownership_info = {
+            "enabled": session.config.use_inpaint_contour_prune,
+            "applied": False,
+            "policy": "shared_fit_view_peel",
+            "extra_gaussians": 0,
+            "reason": "query_only",
+        }
         contour_pruned = np.empty(0, dtype=np.int64)
         contour_info = {
             "enabled": session.config.use_inpaint_contour_prune,
@@ -1891,7 +1882,10 @@ def update_arbitrary_voting_threshold(
             source_model=source_model,
         )
         continuous = _continuous_selection(
-            evidence, state.observations, next_config.voting_threshold
+            evidence,
+            state.observations,
+            next_config.voting_threshold,
+            view_weights_by_id=state.view_weights_by_id or None,
         )
         voting_pool_indices = continuous.indices
         if voting_pool_indices.size == 0:
@@ -1958,14 +1952,15 @@ def update_arbitrary_voting_threshold(
         segment_path = staging_dir / SEGMENT_FILENAME
         shutil.copy2(staged_baseline, segment_path)
 
-        extra, ownership_info = _ownership_selection(
+        extra, ownership_info = _geometric_peel_selection(
             state.session.ctx,
             next_config,
             source_global_indices,
             baseline_global_indices,
-            state.ownership_views,
+            fit_obs,
+            masks_by_id,
+            np.asarray(state.planning_target, dtype=np.float64),
             source_model,
-            cache=state.ownership_cache,
         )
         contour_pruned = np.empty(0, dtype=np.int64)
 
@@ -2041,16 +2036,13 @@ def update_arbitrary_voting_threshold(
 def update_arbitrary_ownership(
     state: ArbitraryPostprocessState,
     *,
-    enabled: bool,
-    min_foreground_share: float | None = None,
-    min_positive_view_separation_degrees: float | None = None,
     use_inpaint_contour_prune: bool | None = None,
     contour_prune_steps: int | None = None,
     use_deep_contour_cleanup: bool | None = None,
     contour_prune_early_stop: bool | None = None,
     source_model: BorrowedGaussianModel | None = None,
 ) -> dict[str, Any]:
-    """Update two-stage background cleanup (Exposure Cleanup + Inpaint Contour Prune)."""
+    """Update unified background cleanup (shared-fit-view peel + contour prune) atomically."""
     from seg_utils.result_diagnostics import (
         load_selection,
         publish_result_version,
@@ -2062,17 +2054,6 @@ def update_arbitrary_ownership(
     previous = session.config
     config = replace(
         previous,
-        use_ownership=bool(enabled),
-        ownership_min_foreground_share=(
-            previous.ownership_min_foreground_share
-            if min_foreground_share is None
-            else float(min_foreground_share)
-        ),
-        ownership_min_positive_view_separation_degrees=(
-            previous.ownership_min_positive_view_separation_degrees
-            if min_positive_view_separation_degrees is None
-            else float(min_positive_view_separation_degrees)
-        ),
         use_inpaint_contour_prune=(
             previous.use_inpaint_contour_prune
             if use_inpaint_contour_prune is None
@@ -2111,35 +2092,31 @@ def update_arbitrary_ownership(
         if active_comp.is_file():
             shutil.copy2(active_comp, staging_dir / COMPRESSION_FILENAME)
 
-        extra, ownership_info = _ownership_selection(
+        fit_obs = state.active_fit_observations
+        masks_by_id, _, _ = _saved_three_zone_masks(session, fit_obs)
+        target_np = np.asarray(state.planning_target, dtype=np.float64)
+        extra, ownership_info = _geometric_peel_selection(
             session.ctx,
             config,
             coarse,
             foreground,
-            state.ownership_views,
+            fit_obs,
+            masks_by_id,
+            target_np,
             source_model,
-            cache=state.ownership_cache,
         )
 
-        contour_pruned = data.get("contour_prune_indices", np.empty(0, dtype=np.int64))
-        contour_info = params.get("post_processing", {}).get("contour_prune")
-        run_stage2 = (
-            use_inpaint_contour_prune is not None
-            or contour_prune_steps is not None
-            or use_deep_contour_cleanup is not None
-            or contour_prune_early_stop is not None
-        )
+        run_stage2 = True
         session.config = config
-        if run_stage2:
-            contour_pruned, contour_info = _contour_prune_selection(
-                session.ctx,
-                config,
-                foreground,
-                extra,
-                state.active_fit_observations,
-                np.asarray(state.planning_target, dtype=np.float64),
-                source_model,
-            )
+        contour_pruned, contour_info = _contour_prune_selection(
+            session.ctx,
+            config,
+            foreground,
+            extra,
+            fit_obs,
+            target_np,
+            source_model,
+        )
 
         background_path = _export_arbitrary_background(
             session, foreground, extra, contour_pruned, target_dir=staging_dir
@@ -2252,11 +2229,9 @@ def apply_arbitrary_boundary_refinement(
                 sel_data["coarse_indices"],
                 kept_ids,
                 pruned_ids,
-                state.ownership_views,
                 state.active_fit_observations,
                 state.planning_target,
                 source_model,
-                cache=state.ownership_cache,
                 virtual_specs_present=virtual_specs_present,
                 target_dir=staging_dir,
             )
@@ -2352,11 +2327,9 @@ def remove_arbitrary_boundary_refinement(
                 sel_data["coarse_indices"],
                 baseline,
                 empty_pruned,
-                state.ownership_views,
                 state.active_fit_observations,
                 state.planning_target,
                 source_model,
-                cache=state.ownership_cache,
                 virtual_specs_present=virtual_specs_present,
                 target_dir=staging_dir,
             )
@@ -2482,7 +2455,7 @@ def run_arbitrary_view_pipeline(
     observed_specs = [query_camera]
     evidence_path: Optional[Path] = None
     stage_selections = None
-    ownership_views: tuple[ownership.OwnershipView, ...] = ()
+    view_weights_by_id: dict[str, float] = {}
     kept_observations: list[Observation] = []
     fit_observations: list[Observation] = []
     curated_masks_by_id: dict[str, ThreeZoneMask] = {}
@@ -2603,18 +2576,11 @@ def run_arbitrary_view_pipeline(
                 if not record["accepted"]
             ]
 
-            from seg_utils.result_diagnostics import load_records
-
-            full_records = load_records(output_path, "completion")
-            ownership_views = ownership.build_ownership_views(
-                initial["query_observation"],
-                kept_observations,
-                dino_masks,
-                full_records,
-                view_plan.target,
+            view_weights_by_id = dict(
+                curation_info.get("view_weights_by_camera", {})
             )
 
-            # Stage 3b: Negative-Exempt Continuous Contribution Voting (F0).
+            # Stage 3b: Quality-Weighted Negative-Exempt Continuous Voting (F0).
             evidence = _continuous_evidence(
                 session,
                 initial["coarse_path"],
@@ -2629,7 +2595,10 @@ def run_arbitrary_view_pipeline(
             )
             evidence_path = output_path / continuous_voting.EVIDENCE_FILENAME
             continuous = _continuous_selection(
-                evidence, kept_observations, config.voting_threshold
+                evidence,
+                kept_observations,
+                config.voting_threshold,
+                view_weights_by_id=view_weights_by_id or None,
             )
             del evidence
             voting_pool_indices = continuous.indices
@@ -2784,7 +2753,7 @@ def run_arbitrary_view_pipeline(
         planning_target=tuple(float(value) for value in view_plan.target),
         evidence_path=evidence_path,
         votes_path=evidence_path,
-        ownership_views=ownership_views,
+        view_weights_by_id=view_weights_by_id,
     )
     if virtual_specs:
         observed_cameras.clear()
@@ -2803,11 +2772,10 @@ def run_arbitrary_view_pipeline(
         coarse_np,
         final_global_indices,
         edge_pruned_indices,
-        ownership_views,
         fit_observations,
         view_plan.target,
         source_model,
-        cache=postprocess_state.ownership_cache,
+        masks_by_id=curated_masks_by_id,
         virtual_specs_present=bool(virtual_specs),
     )
     previews = _render_final_previews(session, segment_path, observed_specs)

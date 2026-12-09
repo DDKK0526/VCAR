@@ -203,208 +203,137 @@ def compute_domain_occlusion(
 def filter_hidden_background(
     full_model: Any,
     coarse_model: Any,
-    fg_pool_idx: np.ndarray,
-    fg_ids: np.ndarray,
-    fit_obs: list[Any],
+    fg_pool_indices: np.ndarray,
+    fg_global_indices: np.ndarray,
+    fit_observations: list[Any],
     query_camera_id: str,
     masks_by_id: dict[str, ThreeZoneMask],
     support_radius: float,
     *,
-    passes: int = 2,
-    max_dimension: int = DEFAULT_TRAIN_MAX_DIM,
-    hidden_q_fin_max: float = 0.05,
-    hidden_q_out_ratio_min: float = 0.70,
-    hidden_q_occ_ratio_max: float = 0.30,
-    hidden_q_out_mass_min: float = 0.5,
-    spike_q_rel_scale_min: float = 3.0,
-    spike_q_out_ratio_min: float = 0.85,
-    spike_q_occ_ratio_max: float = 0.10,
-    spike_q_out_mass_min: float = 10.0,
-    buried_view_fin_max: float = 0.02,
-    buried_view_ratio_min: float = 0.95,
-    buried_view_mass_min: float = 5.0,
-    hull_2v_ratio_min: float = 0.90,
-    hull_2v_mass_min: float = 2.0,
+    max_dim: int = DEFAULT_TRAIN_MAX_DIM,
+    fin_max: float = 0.05,
+    spill_ratio_min: float = 0.85,
+    spill_mass_min: float = 1.0,
+    query_occ_ratio_max: float = 0.30,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-    """Strip hidden under-surface background and multi-view visual-hull violators from F_0."""
+    """Strip buried background and hull-violating floaters via a single unified spill pass."""
     t0 = perf_counter()
-    cur_pool = np.asarray(fg_pool_idx, dtype=np.int64).copy()
-    cur_ids = np.asarray(fg_ids, dtype=np.int64).copy()
-    initial_count = len(cur_ids)
-    if initial_count <= 1:
-        return cur_pool, cur_ids, {
-            "enabled": True,
-            "initial": initial_count,
-            "kept": initial_count,
-            "removed": 0,
-            "passes": [],
-            "seconds": 0.0,
-        }
+    cur_pool = np.asarray(fg_pool_indices, dtype=np.int64).copy()
+    cur_ids = np.asarray(fg_global_indices, dtype=np.int64).copy()
+    initial_count = int(len(cur_ids))
+    if initial_count <= 1 or not fit_observations:
+        return (
+            cur_pool,
+            cur_ids,
+            {
+                "enabled": True,
+                "policy": "unified_1pass",
+                "initial": initial_count,
+                "kept": initial_count,
+                "removed": 0,
+                "passes_run": 0,
+                "seconds": round(perf_counter() - t0, 3),
+            },
+        )
 
-    device = full_model.get_xyz.device
     n_full = len(full_model.get_xyz)
     n_coarse = len(coarse_model.get_xyz)
 
-    scales_full = full_model.get_scaling.detach()[
-        torch.as_tensor(cur_ids, dtype=torch.long, device=device)
-    ]
-    max_scale_orig = scales_full.max(dim=-1).values.cpu().numpy()
-    med_scale = max(float(np.median(max_scale_orig)), 1e-6)
-    rel_scale_orig = max_scale_orig / med_scale
-
-    scaled_views = []
+    scaled_views: list[tuple[bool, Any, ThreeZoneMask]] = []
     q_col = 0
-    for idx, obs in enumerate(fit_obs):
-        cam = scale_camera_spec(get_observation_camera(obs), max_dimension)
-        tz = masks_by_id[obs.camera_id].resize(cam.width, cam.height)
+    for idx_v, obs in enumerate(fit_observations):
         is_q = obs.camera_id == query_camera_id
         if is_q:
-            q_col = idx
+            q_col = idx_v
+        cam = scale_camera_spec(get_observation_camera(obs), max_dim)
+        tz = masks_by_id[obs.camera_id].resize(cam.width, cam.height)
         scaled_views.append((is_q, cam, tz))
 
     num_fit = len(scaled_views)
-    orig_ids_t = torch.as_tensor(cur_ids, dtype=torch.long, device=device)
-
-    all_full_in_orig = np.zeros(initial_count, dtype=np.float32)
-    q_full_vis_orig = np.zeros(initial_count, dtype=np.float32)
+    # Full-scene legitimate foreground evidence across fit views (computed once).
+    all_full_in = np.zeros(initial_count, dtype=np.float32)
+    q_full_vis = np.zeros(initial_count, dtype=np.float32)
     for is_q, cam, tz in scaled_views:
-        weights = np.stack(
-            [
-                tz.allowed_foreground.astype(np.float32),
-                np.ones((cam.height, cam.width), dtype=np.float32),
-            ],
-            axis=-1,
-        )
-        contrib = _render_pixel_contributions(full_model, cam, weights)[orig_ids_t]
-        vals = contrib.detach().cpu().numpy()
-        all_full_in_orig += vals[:, 0]
+        allowed = tz.allowed_foreground.astype(np.float32)
         if is_q:
-            q_full_vis_orig = vals[:, 1]
-
-    active_orig_idx = np.arange(initial_count, dtype=np.int64)
-    pass_logs: list[dict[str, int]] = []
-
-    for pass_num in range(1, max(1, passes) + 1):
-        n_cur = len(cur_ids)
-        if n_cur <= 1:
-            break
-
-        full_fg_mask = np.zeros(n_full, dtype=bool)
-        full_fg_mask[cur_ids] = True
-        full_bg_ids = np.flatnonzero(~full_fg_mask)
-
-        coarse_fg_mask = np.zeros(n_coarse, dtype=bool)
-        coarse_fg_mask[cur_pool] = True
-        coarse_bg_ids = np.flatnonzero(~coarse_fg_mask)
-
-        fg_sub = SubsetGaussianView(full_model, cur_ids)
-
-        v_std_in = np.zeros((n_cur, num_fit), dtype=np.float32)
-        v_std_out_raw = np.zeros((n_cur, num_fit), dtype=np.float32)
-        v_std_out_dom = np.zeros((n_cur, num_fit), dtype=np.float32)
-        v_std_vis = np.zeros((n_cur, num_fit), dtype=np.float32)
-        v_allows_neg = np.zeros(num_fit, dtype=bool)
-
-        for vi, (is_q, cam, tz) in enumerate(scaled_views):
-            v_allows_neg[vi] = tz.allows_negative
-            if is_q:
-                occ, _, _ = compute_domain_occlusion(
-                    full_model, cur_ids, full_bg_ids, full_fg_mask, cam, support_radius
-                )
-            else:
-                occ, _, _ = compute_domain_occlusion(
-                    coarse_model,
-                    cur_pool,
-                    coarse_bg_ids,
-                    coarse_fg_mask,
-                    cam,
-                    support_radius,
-                )
-
-            allowed = tz.allowed_foreground.astype(np.float32)
-            neg_raw = tz.negative.astype(np.float32)
-            neg_dom = (tz.negative & ~occ).astype(np.float32)
             ones = np.ones((cam.height, cam.width), dtype=np.float32)
-
-            w_std = np.stack([allowed, neg_raw, neg_dom, ones], axis=-1)
-            c_std = (
-                _render_pixel_contributions(fg_sub, cam, w_std).detach().cpu().numpy()
-            )
-            v_std_in[:, vi] = c_std[:, 0]
-            v_std_out_raw[:, vi] = c_std[:, 1]
-            v_std_out_dom[:, vi] = c_std[:, 2]
-            v_std_vis[:, vi] = c_std[:, 3]
-
-        all_full_in = all_full_in_orig[active_orig_idx]
-        q_full_vis = q_full_vis_orig[active_orig_idx]
-        rel_scale = rel_scale_orig[active_orig_idx]
-        all_std_vis = v_std_vis.sum(axis=1)
-        fin_frac = all_full_in / np.maximum(all_std_vis, 1e-6)
-
-        q_in = v_std_in[:, q_col]
-        q_out = v_std_out_raw[:, q_col]
-        q_sv = v_std_vis[:, q_col]
-        q_out_ratio = q_out / np.maximum(q_in + q_out, 1e-6)
-        clause_a1 = (
-            (fin_frac < hidden_q_fin_max)
-            & (q_out_ratio > hidden_q_out_ratio_min)
-            & (q_full_vis < hidden_q_occ_ratio_max * q_sv)
-            & (q_out >= hidden_q_out_mass_min)
-        )
-
-        clause_a2 = (
-            (rel_scale >= spike_q_rel_scale_min)
-            & (q_out_ratio > spike_q_out_ratio_min)
-            & (q_full_vis < spike_q_occ_ratio_max * q_sv)
-            & (q_out >= spike_q_out_mass_min)
-        )
-
-        neg_cols = np.flatnonzero(v_allows_neg)
-        if len(neg_cols):
-            s_in = v_std_in[:, neg_cols]
-            s_out = v_std_out_dom[:, neg_cols]
-            s_tot = np.maximum(s_in + s_out, 1e-6)
-            bad_b = (s_out >= buried_view_mass_min) & (
-                s_out >= buried_view_ratio_min * s_tot
-            )
-            clause_b = (fin_frac < buried_view_fin_max) & (bad_b.sum(axis=1) >= 1)
-
-            bad_c = (s_out >= hull_2v_mass_min) & (s_out >= hull_2v_ratio_min * s_tot)
-            clause_c = bad_c.sum(axis=1) >= 2
+            w_f = np.stack([allowed, ones], axis=-1)
+            c_f = _render_pixel_contributions(full_model, cam, w_f).detach().cpu().numpy()
+            all_full_in += c_f[cur_ids, 0]
+            q_full_vis = c_f[cur_ids, 1]
         else:
-            clause_b = np.zeros(n_cur, dtype=bool)
-            clause_c = np.zeros(n_cur, dtype=bool)
+            w_f = allowed[..., None]
+            c_f = _render_pixel_contributions(full_model, cam, w_f).detach().cpu().numpy()
+            all_full_in += c_f[cur_ids, 0]
 
-        drop_mask = clause_a1 | clause_a2 | clause_b | clause_c
-        if drop_mask.all():
-            drop_mask[:] = False
+    # Single standalone foreground render pass with domain-occlusion-exempt negative masks.
+    coarse_fg_mask = np.zeros(n_coarse, dtype=bool)
+    coarse_fg_mask[cur_pool] = True
+    coarse_bg_ids = np.flatnonzero(~coarse_fg_mask)
+    fg_sub = SubsetGaussianView(full_model, cur_ids)
 
-        n_drop = int(drop_mask.sum())
-        pass_logs.append(
-            {
-                "pass": pass_num,
-                "removed": n_drop,
-                "clause_a1": int(clause_a1.sum()),
-                "clause_a2": int(clause_a2.sum()),
-                "clause_b": int(clause_b.sum()),
-                "clause_c": int(clause_c.sum()),
-            }
-        )
-        if n_drop == 0:
-            break
+    v_std_in = np.zeros((initial_count, num_fit), dtype=np.float32)
+    v_std_out = np.zeros((initial_count, num_fit), dtype=np.float32)
+    v_std_vis = np.zeros((initial_count, num_fit), dtype=np.float32)
+    v_allows_neg = np.zeros(num_fit, dtype=bool)
 
-        keep = ~drop_mask
-        cur_pool = cur_pool[keep]
-        cur_ids = cur_ids[keep]
-        active_orig_idx = active_orig_idx[keep]
+    for vi, (is_q, cam, tz) in enumerate(scaled_views):
+        v_allows_neg[vi] = tz.allows_negative
+        allowed = tz.allowed_foreground.astype(np.float32)
+        if is_q:
+            neg_eff = tz.negative.astype(np.float32)
+        else:
+            occ, _, _ = compute_domain_occlusion(
+                coarse_model,
+                cur_pool,
+                coarse_bg_ids,
+                coarse_fg_mask,
+                cam,
+                support_radius,
+            )
+            neg_eff = (tz.negative & ~occ).astype(np.float32)
+        ones = np.ones((cam.height, cam.width), dtype=np.float32)
+        w_std = np.stack([allowed, neg_eff, ones], axis=-1)
+        c_std = _render_pixel_contributions(fg_sub, cam, w_std).detach().cpu().numpy()
+        v_std_in[:, vi] = c_std[:, 0]
+        v_std_out[:, vi] = c_std[:, 1]
+        v_std_vis[:, vi] = c_std[:, 2]
 
+    all_std_vis = v_std_vis.sum(axis=1)
+    fin_frac = all_full_in / np.maximum(all_std_vis, 1e-6)
+
+    # Unified exterior-spill indicator across negative-eligible fit views.
+    spill_hits = np.zeros((initial_count, num_fit), dtype=bool)
+    for vi in range(num_fit):
+        if not v_allows_neg[vi]:
+            continue
+        s_in = v_std_in[:, vi]
+        s_out = v_std_out[:, vi]
+        r_out = s_out / np.maximum(s_in + s_out, 1e-6)
+        hit = (s_out >= spill_mass_min) & (r_out >= spill_ratio_min)
+        if vi == q_col:
+            hit &= q_full_vis < query_occ_ratio_max * v_std_vis[:, vi]
+        spill_hits[:, vi] = hit
+
+    n_spill = spill_hits.sum(axis=1)
+    hidden_spill = (fin_frac < fin_max) & (n_spill >= 1)
+    hull_spill = n_spill >= 2
+    drop_mask = hidden_spill | hull_spill
+    if drop_mask.all():
+        drop_mask[:] = False
+
+    keep = ~drop_mask
+    out_pool = cur_pool[keep]
+    out_ids = cur_ids[keep]
     info = {
         "enabled": True,
-        "initial": int(initial_count),
-        "kept": int(len(cur_ids)),
-        "removed": int(initial_count - len(cur_ids)),
-        "passes_run": len(pass_logs),
-        "passes": pass_logs,
+        "policy": "unified_1pass",
+        "initial": initial_count,
+        "kept": int(len(out_ids)),
+        "removed": int(drop_mask.sum()),
+        "hidden_spill_count": int(hidden_spill.sum()),
+        "hull_spill_count": int(hull_spill.sum()),
+        "passes_run": 1,
         "seconds": round(perf_counter() - t0, 3),
     }
-    return cur_pool, cur_ids, info
+    return out_pool, out_ids, info
