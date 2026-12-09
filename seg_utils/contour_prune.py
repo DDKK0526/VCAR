@@ -240,15 +240,14 @@ def prepare_training_views_fast(
         W_full = w2c[None]
 
         vis_h_t = _flatnonzero_t(alive_hidden & in_frustum)
-        slice_h = len(vis_h_t) < int(n * 0.45)
         with torch.no_grad():
             if len(vis_h_t):
                 pix_h, alpha_h, _ = rasterization(
-                    base_xyz[vis_h_t] if slice_h else base_xyz,
-                    base_rot[vis_h_t] if slice_h else base_rot,
-                    base_scales[vis_h_t] if slice_h else base_scales,
-                    base_opacity[vis_h_t] if slice_h else base_opacity,
-                    base_features[vis_h_t] if slice_h else base_features,
+                    base_xyz[vis_h_t],
+                    base_rot[vis_h_t],
+                    base_scales[vis_h_t],
+                    base_opacity[vis_h_t],
+                    base_features[vis_h_t],
                     W_full,
                     K_full,
                     spec.width,
